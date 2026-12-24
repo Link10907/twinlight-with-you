@@ -1,6 +1,8 @@
 """One request produces local card and HTML drafts without fabricating consent."""
 from __future__ import annotations
 import copy
+import shlex
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,8 +13,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from PIL import Image, ImageDraw
 from twinlight_core import lite, site, state
+from twinlight_core.card_context import image_input
 from twinlight_core.common import ContractError, load, save
 from test_card_art import native_fixture
+from visual_v2_fixtures import brief, design
 
 
 DATA = {
@@ -23,7 +27,8 @@ DATA = {
              "tagline": "仅用于本地流程测试。", "reflection": "不描述真实人物。",
              "art_prompt": "仅用于技术测试的原创抽象几何插画，蓝色圆形位于完整竖版画布中央，不描述真实人物。"},
 }
-BRIEF = "本次独立美术设定：原创纸本版画中的折纸罗盘，低饱和蓝绿与细金线，主体清楚，保留上下文字空间。"
+FREE_TEXT = "本次独立美术设定：原创纸本版画中的折纸罗盘，低饱和蓝绿与细金线，主体清楚，保留上下文字空间。"
+IMAGE_ROLES = ("prototype", "background", "subject", "character", "effects")
 
 
 class OneRequest(unittest.TestCase):
@@ -43,6 +48,12 @@ class OneRequest(unittest.TestCase):
         result = state.check_stage(self.ws)
         self.assertEqual((result["status"], result["next"]["stage"]), ("skipped", "art"))
         return result["next"]
+
+    def write_brief(self, **scene):
+        """Supply this person's bound drawing brief, kept apart from the reviewed text."""
+        persona = lite.persona_digest(load(self.ws / "twinlight.json"))
+        (self.ws / "card" / "art-brief.txt").write_text(brief(persona, **scene), encoding="utf-8")
+        return state.next_action(self.ws)
 
     def native(self, size=(600, 800)):
         saved = load(self.ws / "state.json")
@@ -244,9 +255,14 @@ class OneRequest(unittest.TestCase):
     def test_placeholder_downgrade_still_builds_html(self):
         self.start()
         self.local_review()
+        undecided = state.check_stage(self.ws)
+        self.assertEqual((undecided["stage"], undecided["status"]), ("art", "failed"))
+        self.assertIn("没有选择占位卡", undecided["errors"][0]["message"])
         state.choose_placeholder(self.ws)
         following = self.finish()
         self.assertEqual(following["art_mode"], "placeholder")
+        built = load(self.ws / "site" / "build-report.json")
+        self.assertTrue(built["debug_only"]); self.assertFalse(built["delivery_eligible"])
         self.assertTrue(Path(following["card_preview"]).is_file())
         self.assertTrue(Path(following["html"]).is_file())
         self.assertFalse(following["text_confirmed"])
@@ -255,6 +271,7 @@ class OneRequest(unittest.TestCase):
         self.start()
         self.local_review()
         manifest = self.native(size=(1086, 1448))
+        self.write_brief()
         original = {path: path.read_bytes() for path in (self.ws / "card").glob("*") if path.is_file()}
         text = (self.ws / "twinlight.json").read_bytes()
         self.assertFalse((self.ws / "card" / "prototype.png").exists())
@@ -268,9 +285,10 @@ class OneRequest(unittest.TestCase):
             self.assertEqual(spec["typography"]["title"], DATA["card"]["title"])
             self.assertEqual(spec["typography"]["keywords"], DATA["card"]["keywords"])
             self.assertEqual(spec["typography"]["summarizer"], DATA["summarizer"])
-            for prompt in spec["prompts"].values():
-                self.assertIn("1086×1448", prompt)
+            for role, prompt in spec["prompts"].items():
                 self.assertNotIn("1080×1440", prompt)
+                if role in IMAGE_ROLES:
+                    self.assertIn("1086×1448", prompt)
             self.assertIn("不再生成原型", " ".join(following["do"]))
             self.assertEqual({path: path.read_bytes() for path in original}, original)
             self.assertFalse((self.ws / "card" / "front.png").exists())
@@ -293,13 +311,14 @@ class OneRequest(unittest.TestCase):
                     Image.new("RGB", (1086, 1448), "navy").save(self.ws / "card" / "prototype.png")
                 else:
                     self.native(size=(1086, 1448)).unlink()
+                self.write_brief()
                 original = {path: path.read_bytes() for path in (self.ws / "card").glob("*") if path.is_file()}
                 following = state.next_action(self.ws)
                 self.assertEqual(following["existing_art"]["source"], role)
                 self.assertTrue(following["existing_art"]["validated"])
                 self.assertEqual(following["existing_art"]["canvas"], [1086, 1448])
-                for prompt in following["card_spec"]["prompts"].values():
-                    self.assertIn("1086×1448", prompt)
+                for role in IMAGE_ROLES:
+                    self.assertIn("1086×1448", following["card_spec"]["prompts"][role])
                 self.assertIn("复用", " ".join(following["do"]))
                 self.assertEqual({path: path.read_bytes() for path in original}, original)
 
@@ -307,6 +326,7 @@ class OneRequest(unittest.TestCase):
         self.start()
         self.local_review()
         manifest = self.native(size=(1086, 1448))
+        self.write_brief()
         original = load(manifest)
         for failure in ("different persona", "malformed"):
             with self.subTest(failure=failure):
@@ -338,7 +358,8 @@ class OneRequest(unittest.TestCase):
 
     def test_no_assets_keep_nominal_canvas_as_brief_only(self):
         self.start()
-        following = self.local_review()
+        self.local_review()
+        following = self.write_brief()
         self.assertFalse(following["existing_art"]["validated"])
         self.assertIsNone(following["existing_art"]["source"])
         self.assertEqual((following["card_spec"]["canvas"]["width"], following["card_spec"]["canvas"]["height"]),
@@ -356,17 +377,23 @@ class OneRequest(unittest.TestCase):
         self.assertTrue(following["brief_required"])
         self.assertEqual(following["write"], str(self.ws / "card" / "art-brief.txt"))
         self.assertTrue(following["errors"])
-        brief = Path(following["write"])
-        brief.write_text("太短", encoding="utf-8")
-        self.assertTrue(state.next_action(self.ws)["brief_required"])
-        brief.write_text(BRIEF, encoding="utf-8")
+        written = Path(following["write"])
+        for refused in ("太短", FREE_TEXT):
+            written.write_text(refused, encoding="utf-8")
+            self.assertTrue(state.next_action(self.ws)["brief_required"])
+        written.unlink()
+        # Doing exactly what `next` says must lead out of this step.
+        self.assertTrue(Path(following["image_input_schema"]).is_file())
+        save(Path(following["image_input"]), image_input(design()))
+        prepared = subprocess.run(shlex.split(following["prepare"]), capture_output=True, text=True, timeout=30)
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
         following = state.next_action(self.ws)
         self.assertEqual(following["card_spec"]["persona_digest"], binding)
-        self.assertIn(BRIEF, following["prototype_prompt"])
+        self.assertIn(design()["subject"]["pose"], following["prototype_prompt"])
         self.native(size=(1086, 1448))
         following = state.next_action(self.ws)
         self.assertEqual(following["card_spec"]["canvas"]["width"], 1086)
-        self.assertIn(BRIEF, following["subject_prompt"])
+        self.assertIn(design()["subject"]["main_prop"], following["subject_prompt"])
         following = self.finish()
         self.assertTrue(Path(following["card_preview"]).is_file())
         self.assertTrue(Path(following["html"]).is_file())
@@ -380,9 +407,7 @@ class OneRequest(unittest.TestCase):
         data["card"].pop("art_prompt")
         self.start(data=data)
         self.local_review()
-        brief = self.ws / "card" / "art-brief.txt"
-        brief.write_text(BRIEF, encoding="utf-8")
-        original_spec = state.next_action(self.ws)["card_spec"]
+        original_spec = self.write_brief()["card_spec"]
         self.native()
         self.finish()
         state.confirm(self.ws, "我确认这份虚构测试文字")
@@ -390,9 +415,8 @@ class OneRequest(unittest.TestCase):
         text = (self.ws / "twinlight.json").read_bytes()
         html = (self.ws / "site" / "index.html").read_bytes()
         review = copy.deepcopy(load(self.ws / "state.json")["stages"]["review"])
-        updated = BRIEF + "本次只把美术调整为更克制的珍珠光泽，保持已核对的文字。"
-        brief.write_text(updated, encoding="utf-8")
-        following = state.next_action(self.ws)
+        updated = "更克制的珍珠光泽，右侧浅阴影"
+        following = self.write_brief(lighting=updated)
         self.assertEqual(following["stage"], "art")
         self.assertTrue(following["text_confirmed"])
         self.assertEqual(following["card_spec"]["persona_digest"], original_spec["persona_digest"])

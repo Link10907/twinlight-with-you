@@ -53,6 +53,11 @@ def release(root,mode='card'):
         if k=='card_front':Image.new('RGB',(60,80),(40,50,60)).save(p)
         else:p.write_text('SYNTHETIC fixture for '+k)
         outputs[k]=str(p)
+    return outputs,release_review(root,outputs,mode)
+
+
+def release_review(root,outputs,mode='card'):
+    """Sign one synthetic release observation of these exact outputs."""
     captures={}
     for k,size in [('desktop',(100,80)),('mobile',(50,90))]:
         p=root/(k+'.png');Image.new('RGB',size,(30,40,60)).save(p);captures[k]=ref(root,p)
@@ -69,7 +74,7 @@ def release(root,mode='card'):
             state[name]=1 if active else 0
             r['effect_frames'][k]={'image':ref(root,p),'state':state}
     r=sign(root,r);save(root/'release-review.json',r)
-    return outputs,r
+    return r
 
 
 def design(kind='human',style='eastern-fantasy-scroll'):

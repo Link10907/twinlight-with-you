@@ -24,6 +24,26 @@ jobs:
       - run: node --check assets/lite/lite.js
       - run: node --check assets/viewer/viewer.js
       - run: python -m playwright install --with-deps chromium
+      - name: Software rendering for the browser checks
+        run: |
+          # The runner has no GPU and the checks leave the graphics backend to the browser,
+          # so the WebGL they require has to be asked for explicitly.
+          python - <<'EOF'
+          import os
+          import shlex
+          import sys
+          from pathlib import Path
+          from playwright.sync_api import sync_playwright
+          sys.path.insert(0, 'scripts')
+          from twinlight_core.browser_runtime import launch_flags
+          with sync_playwright() as pw:
+              command = shlex.join([pw.chromium.executable_path, *launch_flags('swiftshader')])
+          browser = Path(os.environ['RUNNER_TEMP'], 'chromium-software')
+          browser.write_text('#!/bin/sh\nexec ' + command + ' "$@"\n', encoding='utf-8')
+          browser.chmod(0o755)
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as env:
+              env.write(f'TWINLIGHT_BROWSER={browser}\n')
+          EOF
       - run: python scripts/check_capacity.py
       - run: python scripts/verify_browser.py --html outputs/demo/index.html --out verification/browser --require-webgl
       - run: python scripts/verify_browser.py --html outputs/demo-pipeline/index.html --out verification/browser-pipeline --require-webgl
@@ -31,7 +51,11 @@ jobs:
       - name: Default independent modules, controlled resume and automatic integration
         run: |
           mkdir -p verification/controlled
-          python scripts/twinlight.py run tests/fixtures/lite/valid.json --workspace runs/controlled --mode both > verification/controlled/first.json
+          RUN="python scripts/twinlight.py run tests/fixtures/lite/valid.json"
+          # The page alone is a separate, explicit request.
+          $RUN --workspace runs/controlled-html --mode html > verification/controlled/html.json
+          # Without recorded host capabilities a card request stops before any image work.
+          $RUN --workspace runs/controlled --mode both > verification/controlled/first.json
           python - <<'EOF'
           import sys
           from pathlib import Path
@@ -39,25 +63,37 @@ jobs:
           sys.path.insert(0, 'tests')
           from twinlight_core.common import load, save
           from twinlight_core.lite import persona_digest
-          from visual_v2_fixtures import images
+          from visual_v2_fixtures import brief, host, images
+          html = load(Path('verification/controlled/html.json'))
+          assert html['dynamic_verified'] is True, html['stages']
+          assert Path(html['outputs']['html']).is_file()
           first = load(Path('verification/controlled/first.json'))
-          assert first['status'] == 'needs_card', first['status']
-          assert Path(first['outputs']['html']).is_file()
+          assert first['status'] == 'capability_blocked', first['status']
+          assert first['outputs'] == {}, first['outputs']
           # Synthetic fixtures exercise orchestration, not fresh image generation or art quality.
+          persona = persona_digest(load(Path('tests/fixtures/lite/valid.json')))
+          save(Path('runs/controlled/host.json'), host())
+          Path('runs/controlled/art-brief.json').write_text(brief(persona), encoding='utf-8')
           native = Path('runs/controlled/native')
           images(native)
           manifest = load(native / 'layers.json')
-          manifest['persona_digest'] = persona_digest(load(Path('tests/fixtures/lite/valid.json')))
+          manifest['persona_digest'] = persona
           manifest['notes'] = 'Synthetic V2 renderer fixture; no real image calls or aesthetic approval.'
           save(native / 'layers.json', manifest)
           EOF
-          python scripts/twinlight.py run tests/fixtures/lite/valid.json --workspace runs/controlled --mode both --layers runs/controlled/native/layers.json > verification/controlled/final.json
+          $RUN --workspace runs/controlled --mode both --host-capabilities runs/controlled/host.json --art-prompt-file runs/controlled/art-brief.json > verification/controlled/card.json
+          $RUN --workspace runs/controlled --mode both --layers runs/controlled/native/layers.json > verification/controlled/final.json
           python - <<'EOF'
           from pathlib import Path
           import sys
           sys.path.insert(0, 'scripts')
           from twinlight_core.common import load
           from twinlight_core.template_origin import verify_site
+          card = load(Path('verification/controlled/card.json'))
+          assert card['status'] == 'needs_card', card['status']
+          # No card yet, so no page: a placeholder page is never built on the way.
+          assert card['outputs'] == {}, card['outputs']
+          assert not Path('runs/controlled/site').exists()
           result = load(Path('verification/controlled/final.json'))
           # Synthetic sources have NO real image calls or visual review: public delivery must stop.
           assert result['status'] == 'needs_art_evidence', result['status']
@@ -65,9 +101,7 @@ jobs:
           assert result['dynamic_verified'] is False
           assert result['quality_verified'] is False
           assert result['generation_provenance_verified'] is False
-          assert result['stages']['html']['reused'] is True
-          assert 'html_with_card' not in result['outputs']
-          assert Path(result['outputs']['html']).is_file()
+          assert result['outputs'] == {}, result['outputs']
           for key in ('card_front', 'card_preview', 'card_pack'):
               assert key not in result['outputs'], key
               assert Path(result['candidate_outputs'][key]).is_file(), key
@@ -100,13 +134,12 @@ jobs:
           sys.path.insert(0, 'scripts')
           sys.path.insert(0, 'tests')
           from twinlight_core.common import load
-          from twinlight_core.cardgen import card_spec
+          from twinlight_core.lite import persona_digest
           from test_card_art import native_fixture
           data = load(Path('runs/ci/twinlight.json'))
-          spec = card_spec(data, generated_at='2026-10-03T00:00:00Z')
           # Synthetic independent RGBA layers exercise ownership and full-canvas registration.
           # No green screen, segmentation, image-model calls or personal history.
-          native_fixture(Path('runs/ci/card'), spec['persona_digest'])
+          native_fixture(Path('runs/ci/card'), persona_digest(data))
           EOF
           $TL check --workspace $W
           $TL check --workspace $W
@@ -143,4 +176,5 @@ jobs:
             runs/ci/report.html
             runs/ci/visual/
             runs/controlled/browser/
+            runs/controlled-html/browser/
           if-no-files-found: ignore

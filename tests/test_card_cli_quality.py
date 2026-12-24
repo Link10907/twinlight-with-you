@@ -16,6 +16,9 @@ from test_card_art import native_fixture
 from test_workflow_reliability import DATA
 from twinlight_core.common import ContractError, load, save
 from twinlight_core.lite import to_profile
+from visual_v2_fixtures import brief
+
+IMAGE_ROLES = ('prototype', 'background', 'subject', 'character', 'effects')
 
 
 class CardCliQuality(unittest.TestCase):
@@ -40,10 +43,12 @@ class CardCliQuality(unittest.TestCase):
                             'subject_bounds': [.19, .24, .61, .81],
                             'text_safe_regions': [[.05, .03, .9, .1]], 'max_text_overlap': 0}
         self.composition_path = self.root / 'composition.json'; save(self.composition_path, self.composition)
+        self.brief = self.root / 'art-direction.json'; self.brief.write_text(brief(self.owner), encoding='utf-8')
         self.paths = {role: self.native / (role + '.png') for role in ('background', 'subject', 'effects')}
 
     def cli(self, out, *, composition=None, prototype=None):
-        args = [sys.executable, str(ROOT / 'scripts/twinlight.py'), 'card-spec', str(self.data_path), '--out', str(out)]
+        args = [sys.executable, str(ROOT / 'scripts/twinlight.py'), 'card-spec', str(self.data_path),
+                '--art-prompt-file', str(self.brief), '--out', str(out)]
         if prototype is not None: args += ['--prototype', str(prototype)]
         if composition is not None: args += ['--composition', str(composition)]
         return subprocess.run(args, capture_output=True, text=True, timeout=30)
@@ -59,7 +64,8 @@ class CardCliQuality(unittest.TestCase):
 
     def assemble(self, out, *, composition=None, prototype=None, font=None):
         return prepare(self.data, self.paths['background'], self.paths['subject'], self.paths['effects'], out,
-                       font or Path('unused-before-copy-validation.ttf'), composition=composition, prototype=prototype)
+                       font or Path('unused-before-copy-validation.ttf'), composition=composition, prototype=prototype,
+                       art_prompt=self.brief.read_text(encoding='utf-8'))
 
     def test_cli_reads_prototype_actual_canvas_without_modifying_image(self):
         original = self.prototype.read_bytes(); out = self.root / 'native-spec.json'
@@ -67,7 +73,7 @@ class CardCliQuality(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         spec = load(out)
         self.assertEqual((spec['canvas']['width'], spec['canvas']['height']), self.size)
-        for prompt in spec['prompts'].values(): self.assertIn('1086×1448', prompt)
+        for role in IMAGE_ROLES: self.assertIn('1086×1448', spec['prompts'][role])
         self.assertEqual(self.prototype.read_bytes(), original)
 
     def test_cli_keeps_same_person_lock_and_native_canvas(self):
@@ -109,12 +115,12 @@ class CardCliQuality(unittest.TestCase):
         self.assertEqual(self.prototype.read_bytes(), prototype_bytes)
 
     def test_prepare_rejects_wrong_prototype_size_and_hash_before_overwriting_files(self):
-        for name, size in [('size', (1080, 1440)), ('hash', self.size)]:
+        for name, size, message in [('size', (1080, 1440), '1 像素取整范围'), ('hash', self.size, '另一张原型')]:
             with self.subTest(name=name):
                 wrong = self.root / (name + '-prototype.png'); Image.new('RGB', size, 'red').save(wrong)
                 out = self.root / ('existing-' + name); out.mkdir()
                 sentinel = out / 'background.png'; sentinel.write_bytes(b'existing-artwork-to-preserve')
-                with self.assertRaises(ContractError):
+                with self.assertRaisesRegex(ContractError, message):
                     self.assemble(out, composition=self.composition, prototype=wrong)
                 self.assertEqual(sentinel.read_bytes(), b'existing-artwork-to-preserve')
                 self.assertFalse((out / 'subject.png').exists())
@@ -128,7 +134,8 @@ class CardCliQuality(unittest.TestCase):
 
     def test_footer_text_respects_later_safe_region_without_moving_native_art(self):
         composition = copy.deepcopy(self.composition)
-        composition['text_safe_regions'] = [[.25, .83, .95, 1]]
+        # A footer region must leave the middle 20-80% free to be used for lettering.
+        composition['text_safe_regions'] = [[.2, .83, .95, 1]]
         originals = {role: path.read_bytes() for role, path in self.paths.items()}
         out = self.root / 'later-footer'
         self.assemble(out, composition=composition, prototype=self.prototype, font=self.font())
@@ -143,18 +150,18 @@ class CardCliQuality(unittest.TestCase):
         bounds = light.getbbox()
         self.assertIsNotNone(bounds, 'footer lettering must remain readable')
         self.assertGreaterEqual(bounds[1] + int(height*.2), int(height*.83))
-        self.assertGreaterEqual(bounds[0] + int(width*.06), int(width*.25) - 3)
+        self.assertGreaterEqual(bounds[0] + int(width*.06), int(width*.2) - 3)
         self.assertLessEqual(bounds[2] + int(width*.06), int(width*.95) + 3)
         for role, original in originals.items():
             self.assertEqual((out / (role + '.png')).read_bytes(), original)
 
     def test_prepare_rejects_foreign_owner_and_canvas_lock_before_copying(self):
-        for name, updates in [('owner', {'persona_digest': 'f' * 64}),
-                              ('canvas', {'canvas': {'width': 1080, 'height': 1440}})]:
+        for name, updates, message in [('owner', {'persona_digest': 'f' * 64}, 'different persona'),
+                                       ('canvas', {'canvas': {'width': 1080, 'height': 1440}}, 'Composition canvas')]:
             with self.subTest(name=name):
                 invalid = copy.deepcopy(self.composition); invalid.update(updates)
                 out = self.root / ('wrong-' + name)
-                with self.assertRaises(ContractError):
+                with self.assertRaisesRegex(ContractError, message):
                     self.assemble(out, composition=invalid, prototype=self.prototype)
                 self.assertFalse(out.exists())
 

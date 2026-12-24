@@ -15,30 +15,33 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import twinlight_core
 from twinlight_core import cardgen
-from twinlight_core.art_quality import compile_visual_brief
 from twinlight_core.common import ContractError
 from test_art_quality_gate import PERSONA, design_fixture, synthetic_dossier, sha256
+from visual_v2_fixtures import design
 
 
 class StructuredPromptTests(unittest.TestCase):
     def setUp(self):
-        self.design = design_fixture()
+        self.design = design()
         self.data = {'name': 'TEST', 'summarizer': 'GPT', 'card': {'title': 'PAPER MAKER', 'english_title': 'A CAREFUL BUILDER',
                       'keywords': ['Curiosity', 'Practice'], 'tagline': 'Build one small thing well.', 'reflection': 'Synthetic content only.'}}
         lite = types.ModuleType('twinlight_core.lite'); lite.persona_digest = lambda data: PERSONA
         p = mock.patch.dict(sys.modules, {'twinlight_core.lite': lite}); p.start(); self.addCleanup(p.stop)
         p = mock.patch.object(twinlight_core, 'lite', lite, create=True); p.start(); self.addCleanup(p.stop)
 
-    def test_per_layer_prompts_include_the_chosen_visual_scene(self):
-        text = json.dumps(self.design, ensure_ascii=False)
-        prompts = cardgen.art_prompts({'art_prompt': text}, canvas=(300, 400))
-        visual = compile_visual_brief(text)
-        for role in ('prototype', 'background', 'subject', 'effects', 'spirit'):
-            self.assertIn(visual, prompts[role])
-            self.assertNotIn('persona_digest', prompts[role])
-            self.assertNotIn('不询问创意选择', prompts[role])
-        self.assertIn('真实 alpha', prompts['subject'])
-        self.assertIn('300×400', prompts['background'])
+    def test_prototype_carries_the_chosen_scene_and_layers_only_edit_it(self):
+        prompts = cardgen.art_prompts({'art_prompt': json.dumps(self.design, ensure_ascii=False)}, canvas=(300, 400))
+        subject, scene = self.design['subject'], self.design['scene']
+        for value in (subject['species'], subject['pose'], scene['setting'], scene['lighting'], scene['composition']):
+            self.assertIn(value, prompts['prototype'])
+        for role in ('background', 'subject', 'effects'):
+            self.assertIn('Image1 是唯一已审查原型', prompts[role]); self.assertNotIn(scene['setting'], prompts[role])
+        for role in ('prototype', 'background', 'subject', 'effects'):
+            self.assertIn('300×400', prompts[role])
+        for prompt in prompts.values():
+            for private in (PERSONA, subject['selection_basis'], self.design['selection_reason']):
+                self.assertNotIn(private, prompt)
+        self.assertIn('原生 alpha 透明', prompts['subject'])
 
     def test_structured_brief_does_not_change_persona_content(self):
         before = copy.deepcopy(self.data)
@@ -48,18 +51,20 @@ class StructuredPromptTests(unittest.TestCase):
 
     def test_wrong_persona_design_cannot_be_used(self):
         self.design['persona_digest'] = 'b' * 64
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, 'different person'):
             cardgen.card_spec(self.data, generated_at='2026-10-04', art_prompt=json.dumps(self.design))
 
-    def test_legacy_plain_brief_is_still_a_brief_not_a_verified_card(self):
-        spec = cardgen.card_spec(self.data, generated_at='2026-10-04', art_prompt='A deliberate handmade paper scene with a calm uncluttered composition.')
-        self.assertEqual(spec['generation_status'], 'brief_only')
-        self.assertFalse(spec['quality_review']['automatic_approval'])
+    def test_free_text_and_v1_briefs_are_refused(self):
+        plain = 'A deliberate handmade paper scene with a calm uncluttered composition.'
+        for brief, message in ((plain, 'Free-text'), (json.dumps(design_fixture()), 'Legacy broad briefs')):
+            with self.subTest(message=message), self.assertRaisesRegex(ContractError, message):
+                cardgen.card_spec(self.data, generated_at='2026-10-04', art_prompt=brief)
 
     def test_structured_json_length_has_a_bound(self):
-        self.design['unused'] = 'A' * 6500
-        with self.assertRaises(ContractError):
-            cardgen.card_spec(self.data, generated_at='2026-10-04', art_prompt=json.dumps(self.design))
+        for direction, size in ((design_fixture(), 6500), (self.design, 12500)):
+            direction['unused'] = 'A' * size
+            with self.subTest(version=direction['version']), self.assertRaisesRegex(ContractError, '超出大小限制'):
+                cardgen.card_spec(self.data, generated_at='2026-10-04', art_prompt=json.dumps(direction))
 
 
 class NativeAssemblyTests(unittest.TestCase):
@@ -94,7 +99,8 @@ class NativeAssemblyTests(unittest.TestCase):
             self.assertEqual(sha256(self.source / (role + '.png')), digest)
             self.assertEqual(sha256(self.out / (role + '.png')), digest)
         report = json.loads((self.out / 'typography-report.json').read_text())
-        self.assertEqual(report['theme']['frame'], 'none'); self.assertFalse(report['overlap'])
+        for key, value in self.design['typography'].items(): self.assertEqual(report['theme'][key], value)
+        self.assertFalse(report['overlap'])
         self.assertTrue((self.out / 'art-direction.json').is_file())
 
     def test_explicit_nonempty_spirit_is_copied_not_erased(self):
@@ -104,12 +110,12 @@ class NativeAssemblyTests(unittest.TestCase):
 
     def test_nonempty_existing_spirit_is_not_silently_overwritten(self):
         self.out.mkdir(); p = self.out / 'spirit.png'; Image.new('RGBA', (300, 400), (1, 2, 3, 255)).save(p); before = sha256(p)
-        with self.assertRaises(ContractError): self.prepare()
+        with self.assertRaisesRegex(ContractError, '已有非空 spirit'): self.prepare()
         self.assertEqual(sha256(p), before)
 
     def test_mismatched_spirit_canvas_is_rejected_without_resizing(self):
         p = self.source / 'companion.png'; Image.new('RGBA', (600, 800)).save(p)
-        with self.assertRaises(ContractError): self.prepare(spirit=p)
+        with self.assertRaisesRegex(ContractError, 'spirit 必须保留同一逻辑画布'): self.prepare(spirit=p)
         self.assertFalse(self.out.exists())
 
 

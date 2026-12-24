@@ -48,7 +48,7 @@ def accepted(workspace,source=None,variant=0):
     if source:shutil.copyfile(source,path)
     else:picture(path,task['role'],tuple(task['canvas']),variant)
     result={'task_id':task['task_id'],'outcome':'success','disposition':'accepted','reason':NOTE,
-            'review_method':'self','output':path.relative_to(workspace).as_posix()}
+            'review_method':'self','output':path.relative_to(workspace.resolve()).as_posix()}
     jobs.record(workspace,result);return path
 
 

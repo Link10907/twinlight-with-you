@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from twinlight_core.common import ROOT, ContractError, load
 from twinlight_core import lite, state as fsm
 from twinlight_core.site import lite_layers, build_lite, PERSONAL_TOKENS
+from visual_v2_fixtures import brief
 from PIL import Image, ImageDraw
 
 FIX = ROOT / 'tests' / 'fixtures' / 'lite'
@@ -123,7 +124,7 @@ class Art(unittest.TestCase):
 
     def test_build_fills_every_token(self):
         data = lite.check_text(EXAMPLE.read_text(encoding='utf-8'))['data']
-        rep = build_lite(data, self.p / 'site', generated_at=AT, confirmed=True)
+        rep = build_lite(data, self.p / 'site', generated_at=AT, confirmed=True, debug_placeholder=True)
         html = (self.p / 'site' / 'index.html').read_text(encoding='utf-8')
         self.assertFalse([t for t in PERSONAL_TOKENS if f'__{t}__' in html])
         self.assertTrue(rep['share_allowed'])
@@ -140,6 +141,11 @@ class Workflow(unittest.TestCase):
     def write(self, src):
         shutil.copyfile(src, self.ws / 'twinlight.json')
 
+    def write_brief(self):
+        persona = lite.persona_digest(load(self.ws / 'twinlight.json'))
+        (self.ws / 'card' / 'art-brief.txt').write_text(brief(persona), encoding='utf-8')
+        return fsm.next_action(self.ws)
+
     def test_full_run(self):
         self.assertEqual(self.first['stage'], 'profile')
         self.write(FIX / 'fenced.txt')
@@ -149,11 +155,12 @@ class Workflow(unittest.TestCase):
         self.assertIn('preview', r['next'])
         self.assertEqual(fsm.check_stage(self.ws)['stage'], 'review')
         self.assertEqual(fsm.confirm(self.ws, '可以')['next']['stage'], 'art')
-        nxt = fsm.next_action(self.ws)
-        self.assertIn('真实 alpha', nxt['subject_prompt'])
+        self.assertTrue(fsm.next_action(self.ws)['brief_required'])
+        nxt = self.write_brief()
+        self.assertIn('原生 alpha 透明', nxt['subject_prompt'])
         self.assertIn('card_spec', nxt)
         self.assertIn('prototype_prompt', nxt)
-        self.assertIn('不要画人物', nxt['background_prompt'])
+        self.assertIn('移除主角及接触道具', nxt['background_prompt'])
         self.assertEqual(fsm.choose_placeholder(self.ws)['next']['stage'], 'build')
         for stage in ('build', 'visual', 'report'):
             self.assertEqual(fsm.check_stage(self.ws)['stage'], stage)
@@ -185,7 +192,7 @@ class Workflow(unittest.TestCase):
 
     def test_opaque_character_fails_and_native_layers_pass(self):
         self.write(EXAMPLE); fsm.check_stage(self.ws); fsm.confirm(self.ws, '好的')
-        (self.ws / 'card').mkdir(exist_ok=True)
+        self.write_brief()
         noise = Image.effect_noise((600, 800), 80).convert('RGB')
         noise.save(self.ws / 'card' / 'subject.png')
         r = fsm.check_stage(self.ws)

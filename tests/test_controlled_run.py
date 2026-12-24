@@ -18,6 +18,7 @@ from twinlight_core import lite, run as controlled, site
 from twinlight_core.common import ContractError, load, save
 from twinlight_core.template_origin import verify_site
 from test_card_art import native_fixture
+from visual_v2_fixtures import brief
 
 
 class ControlledRun(unittest.TestCase):
@@ -37,20 +38,25 @@ class ControlledRun(unittest.TestCase):
     def art(self):
         return native_fixture(self.folder / "art", lite.persona_digest(self.data))
 
-    def test_missing_native_card_keeps_actual_verified_html_and_requests_real_generation(self):
-        result = self.execute()
+    def brief(self, **scene):
+        path = self.folder / "art-direction.json"
+        path.write_text(brief(lite.persona_digest(self.data), **scene), encoding="utf-8")
+        return path
+
+    def test_missing_native_card_requests_real_generation_and_builds_no_page(self):
+        with mock.patch.object(site, "build_lite", side_effect=AssertionError("No page without the requested card")):
+            result = self.execute(art_prompt_file=self.brief())
         self.assertEqual(result["status"], "needs_card")
         self.assertEqual(result["next_action"]["type"], "generate_native_layers")
-        self.assertTrue(Path(result["outputs"]["html"]).is_file())
-        self.assertTrue(verify_site(Path(result["outputs"]["html"]))["ok"])
-        self.assertNotIn("card_front", result["outputs"])
+        self.assertTrue(Path(result["next_action"]["generation_plan"]).is_file())
+        self.assertEqual(result["outputs"], {})
+        self.assertFalse(list(self.ws.rglob("*.html")))
         self.assertFalse(result["dynamic_verified"])
         self.assertFalse(result["quality_verified"])
         self.assertFalse(result["text_confirmed"])
         self.assertEqual(result["stages"]["card"]["attempts"], 0)
         self.assertEqual(self.input.read_bytes(), self.original)
         self.assertEqual((self.ws / "content.json").read_bytes(), self.original)
-        self.assertEqual(load(self.ws / "site/profile.json")["release"], {"draft": True, "share_allowed": False})
 
     def test_html_only_does_not_request_or_execute_card_module(self):
         self.data["card"].pop("art_prompt")
@@ -60,6 +66,8 @@ class ControlledRun(unittest.TestCase):
         self.assertEqual(result["status"], "dynamic_unverified")
         self.assertNotIn("card", result["stages"])
         self.assertFalse((self.ws / "card").exists())
+        self.assertTrue(verify_site(Path(result["outputs"]["html"]))["ok"])
+        self.assertEqual(load(self.ws / "site/profile.json")["release"], {"draft": True, "share_allowed": False})
 
     def test_integrated_delivery_checks_only_the_two_delivered_html_files(self):
         """An irrelevant base-page check cannot block the final native card."""
@@ -79,11 +87,7 @@ class ControlledRun(unittest.TestCase):
         self.assertTrue(result["dynamic_verified"])
 
     def test_missing_v2_handoff_is_rebuilt_when_spec_cache_is_intact(self):
-        from visual_v2_fixtures import design
-        direction = design()
-        direction["persona_digest"] = lite.persona_digest(self.data)
-        brief = self.folder / "art-direction.json"
-        save(brief, direction)
+        brief = self.brief()
         first = self.execute(art_prompt_file=brief)
         self.assertEqual(first["stages"]["card_brief"]["status"], "files_ready")
         plan = self.ws / "card/generation-plan.json"
@@ -95,11 +99,7 @@ class ControlledRun(unittest.TestCase):
         self.assertTrue(resumed["stages"]["card_brief"]["verification"]["ok"])
 
     def test_changed_v2_generation_prompt_is_not_silently_reused(self):
-        from visual_v2_fixtures import design
-        direction = design()
-        direction["persona_digest"] = lite.persona_digest(self.data)
-        brief = self.folder / "art-direction.json"
-        save(brief, direction)
+        brief = self.brief()
         self.execute(art_prompt_file=brief)
         prompt = self.ws / "card/prompts/prototype.txt"
         expected = prompt.read_bytes()
@@ -122,16 +122,14 @@ class ControlledRun(unittest.TestCase):
         self.assertFalse((self.ws / "site").exists())
         self.assertNotIn("integration", result["stages"])
 
-    def test_native_layers_resume_auto_integrates_without_rebuilding_basic_html(self):
-        first = self.execute()
-        base = Path(first["outputs"]["html"])
-        base_before = (base.read_bytes(), base.stat().st_mtime_ns)
+    def test_native_layers_resume_auto_integrates_and_is_reused(self):
+        first = self.execute(art_prompt_file=self.brief())
+        self.assertEqual((first["status"], first["outputs"]), ("needs_card", {}))
         manifest = self.art()
         source_bytes = {p.name: p.read_bytes() for p in manifest.parent.iterdir() if p.is_file()}
         result = self.execute(layers=manifest)
         self.assertEqual(result["status"], "dynamic_unverified")
-        self.assertTrue(result["stages"]["html"]["reused"])
-        self.assertEqual((base.read_bytes(), base.stat().st_mtime_ns), base_before)
+        self.assertNotIn("html", result["outputs"])
         self.assertTrue(verify_site(Path(result["outputs"]["html_with_card"]))["ok"])
         self.assertEqual(load(self.ws / "site-with-card/profile.json")["persona"]["art_mode"], "layered")
         self.assertFalse(result["quality_verified"])
@@ -156,15 +154,13 @@ class ControlledRun(unittest.TestCase):
 
         with mock.patch.object(controlled, "_browser", side_effect=checked):
             result = self.execute(layers=manifest)
-        self.assertEqual(result["status"], "partial_success")
+        self.assertEqual(result["status"], "failed")
         self.assertFalse(result["ok"])
         self.assertFalse(result["dynamic_verified"])
         self.assertEqual(result["next_action"]["type"], "repair")
         self.assertEqual(result["stages"]["card"]["status"], "failed")
         self.assertEqual(result["stages"]["integration"]["status"], "failed")
-        self.assertTrue(Path(result["outputs"]["html"]).is_file())
-        self.assertNotIn("card_pack", result["outputs"])
-        self.assertNotIn("html_with_card", result["outputs"])
+        self.assertEqual(result["outputs"], {})
         modified_source = (manifest.parent / "subject.png").read_bytes()
         self.assertNotEqual(initial_source, modified_source)
         repaired = self.execute()
@@ -189,23 +185,22 @@ class ControlledRun(unittest.TestCase):
 
         with mock.patch.object(controlled, "_browser", side_effect=checked):
             result = self.execute(layers=manifest)
-        self.assertEqual(result["status"], "partial_success")
+        self.assertEqual(result["status"], "failed")
         self.assertEqual(result["stages"]["card"]["status"], "failed")
         self.assertEqual(result["stages"]["integration"]["status"], "failed")
         self.assertFalse(result["dynamic_verified"])
-        self.assertEqual(set(result["outputs"]), {"html"})
+        self.assertEqual(result["outputs"], {})
 
-    def test_invalid_card_does_not_discard_html_and_actual_retries_are_bounded(self):
+    def test_invalid_card_builds_no_page_and_actual_retries_are_bounded(self):
         manifest = self.art()
         wrong = load(manifest)
         wrong["persona_digest"] = "0" * 64
         save(manifest, wrong)
         for attempt in (1, 2, 3):
             result = self.execute(layers=manifest)
-            self.assertEqual(result["status"], "partial_success")
+            self.assertEqual(result["status"], "failed")
             self.assertEqual(result["stages"]["card"]["attempts"], attempt)
-            self.assertTrue(Path(result["outputs"]["html"]).is_file())
-            self.assertNotIn("card_front", result["outputs"])
+            self.assertEqual(result["outputs"], {})
         result = self.execute()
         self.assertEqual(result["stages"]["card"]["status"], "blocked")
         self.assertEqual(result["stages"]["card"]["attempts"], 3)
@@ -215,13 +210,14 @@ class ControlledRun(unittest.TestCase):
         self.assertEqual(repaired["stages"]["card"]["status"], "files_ready")
         self.assertEqual(repaired["stages"]["card"]["attempts"], 0)
 
-    def test_malformed_manifest_does_not_abort_independent_html(self):
+    def test_malformed_manifest_is_reported_and_builds_no_page(self):
         manifest = self.folder / "broken-layers.json"
         save(manifest, {"assets": []})
         result = self.execute(layers=manifest)
-        self.assertEqual(result["status"], "partial_success")
+        self.assertEqual(result["status"], "failed")
         self.assertEqual(result["stages"]["card"]["status"], "failed")
-        self.assertTrue(Path(result["outputs"]["html"]).is_file())
+        self.assertEqual(result["next_action"]["failed_stages"], ["card"])
+        self.assertEqual(result["outputs"], {})
 
     def test_html_failure_keeps_independent_card(self):
         manifest = self.art()
@@ -233,16 +229,9 @@ class ControlledRun(unittest.TestCase):
         self.assertNotIn("html_with_card", result["outputs"])
         self.assertEqual(result["stages"]["card"]["status"], "files_ready")
 
-    def test_html_failure_keeps_pending_card_action(self):
-        with mock.patch.object(site, "build_lite", side_effect=ContractError("Test HTML renderer failure")):
-            result = self.execute()
-        self.assertEqual(result["status"], "failed")
-        self.assertEqual(result["next_action"]["pending_actions"][0]["type"], "generate_native_layers")
-        self.assertTrue(result["next_action"]["continue_independent_modules"])
-
     def test_font_preflight_does_not_require_font_for_completed_native_layers(self):
         with mock.patch.object(controlled, "_font_preflight", return_value={"status": "unavailable", "reason": "Test missing font"}):
-            pending = self.execute()
+            pending = self.execute(art_prompt_file=self.brief())
         self.assertEqual(pending["status"], "needs_card")
         self.assertEqual(pending["next_action"]["image_capability"], "unknown_required")
         self.assertEqual(pending["next_action"]["typography_font"]["status"], "unavailable")
@@ -279,36 +268,41 @@ class ControlledRun(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "another requested mode"):
             self.execute(mode="html")
 
-    def test_missing_art_brief_returns_action_after_successful_html(self):
+    def test_missing_art_brief_returns_the_preparation_action(self):
         self.data["card"].pop("art_prompt")
         save(self.input, self.data)
         result = self.execute()
         self.assertEqual(result["status"], "needs_card")
         self.assertEqual(result["next_action"]["type"], "prepare_art_direction")
-        self.assertTrue(Path(result["outputs"]["html"]).is_file())
+        self.assertIn(lite.persona_digest(self.data), result["next_action"]["prepare"])
+        self.assertEqual(result["outputs"], {})
         self.assertEqual(result["stages"]["card"]["attempts"], 0)
 
-    def test_invalid_independent_brief_does_not_discard_html(self):
-        brief = self.folder / "art-direction.txt"
-        brief.write_text("短", encoding="utf-8")
-        result = self.execute(art_prompt_file=brief)
-        self.assertEqual(result["status"], "partial_success")
-        self.assertEqual(result["stages"]["card_brief"]["status"], "failed")
-        self.assertTrue(Path(result["outputs"]["html"]).is_file())
+    def test_invalid_independent_brief_is_reported_and_repairable(self):
+        brief = self.brief()
+        for text in ("短", "本次独立美术设定：原创纸本版画中的折纸罗盘，低饱和蓝绿与细金线，主体清楚，保留上下文字空间。"):
+            brief.write_text(text, encoding="utf-8")
+            result = self.execute(art_prompt_file=brief)
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["stages"]["card_brief"]["status"], "failed")
+            self.assertEqual(result["outputs"], {})
         self.assertEqual(self.input.read_bytes(), self.original)
-        brief.write_text("本次独立美术设定：原创纸本版画中的折纸罗盘，低饱和蓝绿与细金线，主体清楚，保留上下文字空间。", encoding="utf-8")
-        repaired = self.execute(art_prompt_file=brief)
+        repaired = self.execute(art_prompt_file=self.brief())
         self.assertEqual(repaired["status"], "needs_card")
         self.assertEqual(repaired["next_action"]["type"], "generate_native_layers")
 
     def test_missing_tools_and_waiting_art_do_not_consume_retry_budget(self):
-        for _ in range(4):
-            with mock.patch.object(controlled.importlib.util, "find_spec", return_value=None):
-                result = controlled._run_mechanical(self.input, self.ws)
-            self.assertEqual(result["status"], "needs_card")
-            self.assertEqual(result["stages"]["html_browser"]["status"], "unavailable")
-            self.assertEqual(result["stages"]["html_browser"]["attempts"], 0)
-            self.assertEqual(result["stages"]["card"]["attempts"], 0)
+        waiting = {"both": ("needs_card", "card", "needs_card"), "html": ("dynamic_unverified", "html_browser", "unavailable")}
+        for mode, (status, stage, state) in waiting.items():
+            with self.subTest(mode=mode):
+                self.ws = self.folder / ("run-" + mode)
+                for _ in range(4):
+                    with mock.patch.object(controlled.importlib.util, "find_spec", return_value=None):
+                        result = controlled._run_mechanical(self.input, self.ws, mode=mode,
+                                                            art_prompt_file=self.brief() if mode == "both" else None)
+                    self.assertEqual(result["status"], status)
+                    self.assertEqual(result["stages"][stage]["status"], state)
+                    self.assertEqual(result["stages"][stage]["attempts"], 0)
 
     def test_current_template_gate_failure_invalidates_cached_success(self):
         self.execute(mode="html")

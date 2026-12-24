@@ -15,6 +15,8 @@ from PIL import Image, ImageDraw
 from twinlight_core import state
 from twinlight_core.cardgen import card_spec
 from twinlight_core.common import ContractError, load, save
+from twinlight_core.lite import persona_digest
+from visual_v2_fixtures import brief
 
 DATA = {
     'twinlight': 'lite-1', 'name': '合成测试', 'summarizer': '未知',
@@ -109,7 +111,8 @@ class ArtRecovery(unittest.TestCase):
         lineart = Image.new('RGB', (600, 800), 'white')
         ImageDraw.Draw(lineart).rectangle((100, 100, 300, 600), outline='black', width=3)
         lineart.save(card / 'lineart.png')
-        save(card / 'layers.json', card_spec(DATA, generated_at='2000-01-01T00:00:00Z')['manifest_template'])
+        save(card / 'layers.json', card_spec(DATA, generated_at='2000-01-01T00:00:00Z',
+                                             art_prompt=brief(persona_digest(DATA)))['manifest_template'])
         # front.png is a derived preview; a mode change must redraw it while
         # preserving every original image-generator output.
         original = {path.name: path.read_bytes() for path in card.glob('*.png') if path.name != 'front.png'}

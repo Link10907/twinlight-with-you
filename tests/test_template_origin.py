@@ -134,7 +134,7 @@ class TemplateOrigin(unittest.TestCase):
 
     def test_lite_and_strict_builds_share_receipt_and_verification(self):
         lite_out=self.root/'lite'
-        site.build_lite(self.data,lite_out,generated_at=AT)
+        site.build_lite(self.data,lite_out,generated_at=AT,debug_placeholder=True)
         strict_out=self.root/'strict'
         site.build(load(ROOT/'examples/demo/history.json'),load(ROOT/'examples/demo/analysis.json'),strict_out)
         self.assertTrue(verify_site(lite_out)['ok'])

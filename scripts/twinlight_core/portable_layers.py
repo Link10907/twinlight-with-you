@@ -145,7 +145,7 @@ def prepare_assisted(data: dict, prototype: Path, background: Path, out: Path, f
         if role + '_mask' in inputs:
             path = sources / (role + '-extracted.png'); outputs[role].save(path)
         else:
-            path = local_asset(out, inputs[role]['file'])
+            path = out / inputs[role]['file']
         inputs[role + '_assembled'] = {'file': path.relative_to(out).as_posix(), 'sha256': sha(path)}
     # Reuse the existing typesetter, depth contract and validator, but do not
     # re-enter the strict art-prompt compiler after pictures already exist.
