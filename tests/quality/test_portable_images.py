@@ -21,7 +21,7 @@ from prepare_card_layers import font_path
 
 class ImageTaskTests(unittest.TestCase):
     def setUp(self):
-        t=tempfile.TemporaryDirectory();self.addCleanup(t.cleanup);self.root=Path(t.name);self.w=self.root/'work'
+        t=tempfile.TemporaryDirectory();self.addCleanup(t.cleanup);self.root=Path(t.name).resolve();self.w=self.root/'work'
         self.src=start(self.w)
     def plan(self):return jobs.next_task(self.w,load(self.w/'capabilities.json'))
     def result(self,task,reserved,**extra):

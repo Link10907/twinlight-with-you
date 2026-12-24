@@ -4,7 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from visual_v2_fixtures import design, save
+from visual_v2_fixtures import design, host, save
+from twinlight_core.card_context import preset
 from twinlight_core.generation_plan import write_plan
 from twinlight_core.visual_contract import default_style, style_for, style_references
 
@@ -14,10 +15,7 @@ class StyleSelectionTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.caps = {'version':'image-capabilities-1','image_generation':True,
-                     'reference_images':True,'native_transparency':True,
-                     'canvas_selection':'prompt_only','native_canvases':[],
-                     'source':'Synthetic compiler fixture, not an actual image provider invocation.'}
+        self.caps = {**host()['image'], 'canvas_selection':'prompt_only', 'native_canvases':[]}
 
     def compile(self, style_id, kind):
         selected = style_for(style_id)
@@ -66,8 +64,8 @@ class StyleSelectionTests(unittest.TestCase):
             style = style_for(style_id)
             content, plan, prompt = self.compile(style_id, 'human')
             self.assertEqual(content['typography'], style['typography_default'])
-            for field in ('visual_language', 'materials_and_light', 'palette'):
-                self.assertIn(style[field], prompt)
+            for value in preset(content['style']).values():
+                self.assertIn(value, prompt)
             self.assertEqual(plan['style_binding']['sha256'], style['sha256'])
 
 

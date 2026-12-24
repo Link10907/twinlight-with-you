@@ -13,6 +13,7 @@ from prepare_card_layers import prepare
 from twinlight_core.common import ContractError, load, save
 from twinlight_core.lite import to_profile
 from test_card_art import native_fixture
+from visual_v2_fixtures import brief
 
 
 class CardPackage(unittest.TestCase):
@@ -54,7 +55,8 @@ class CardPackage(unittest.TestCase):
         if font is None:
             self.skipTest('This test requires a local raster font')
         paths = {k: self.root / 'native' / (k+'.png') for k in ['subject', 'effects', 'background']}
-        report = prepare(self.data, paths['background'], paths['subject'], paths['effects'], self.root / 'assembled', font)
+        report = prepare(self.data, paths['background'], paths['subject'], paths['effects'], self.root / 'assembled', font,
+                         art_prompt=brief(self.owner))
         self.assertTrue(report['ok'])
         self.assertEqual(report['size'], [600, 800])
         self.assertEqual(load(self.root / 'assembled/layers.json')['persona_digest'], self.owner)

@@ -16,19 +16,20 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
-from twinlight_core import run as controller
+from twinlight_core import run as controller, site as real_site
 import twinlight_core
 from twinlight_core.common import load, save
-from visual_v2_fixtures import PERSONA, ref, dossier as synthetic_dossier, minimal_embedded
+from visual_v2_fixtures import PERSONA, change_review, dossier as synthetic_dossier, host, minimal_embedded, release_review
 
 
 class DeliveryQualityGateTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(); self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve(); self.work = self.root / 'run'
-        self.manifest = synthetic_dossier(self.root / 'art')
+        self.manifest = synthetic_dossier(self.root / 'art', size=(300, 400))
         self.data = {'twinlight': 'lite-1', 'name': 'TEST PERSON', 'summarizer': 'TEST', 'card': {}}
         self.input = self.root / 'person.json'; save(self.input, self.data)
+        self.host = self.root / 'host.json'; save(self.host, host())
         self.built = []
         self.browser_hook = None
         self.template_ok = True
@@ -57,7 +58,8 @@ class DeliveryQualityGateTests(unittest.TestCase):
             return m
         package_names = {
             'lite': module('twinlight_core.lite', persona_digest=lambda d: PERSONA),
-            'site': module('twinlight_core.site', build_lite=build_lite, render_card_preview=render_card_preview),
+            'site': module('twinlight_core.site', build_lite=build_lite, render_card_preview=render_card_preview,
+                           fill=real_site.fill, uri=real_site.uri),
             'art': module('twinlight_core.art', validate_layers=lambda *args: {'art_status': 'generated'}),
             'cardgen': module('twinlight_core.cardgen', read_card_data=load, card_spec=lambda *a, **k: {}),
             'template_origin': module('twinlight_core.template_origin', verify_site=lambda *a: {'ok': self.template_ok}),
@@ -75,29 +77,33 @@ class DeliveryQualityGateTests(unittest.TestCase):
         patch = mock.patch.object(controller, '_browser', side_effect=browser); patch.start(); self.addCleanup(patch.stop)
 
     def execute(self, **kwargs):
-        return controller.run(self.input, self.work, **kwargs)
+        """Resume once with a synthetic release review when only that is missing."""
+        result = controller.run(self.input, self.work, host_capabilities=self.host, **kwargs)
+        if result['status'] == 'needs_release_review':
+            release_review(self.work, result['outputs'], result['mode'])
+            result = controller.run(self.input, self.work, **kwargs)
+        return result
 
     def test_public_route_blocks_source_less_layers_before_html_integration(self):
         (self.manifest.parent / 'art-evidence.json').unlink()
         r = self.execute(layers=self.manifest)
         self.assertEqual(r['status'], 'needs_art_evidence'); self.assertFalse(r['complete'])
-        self.assertEqual(self.built, ['site']); self.assertNotIn('html_with_card', r['outputs'])
-        self.assertNotIn('card_pack', r['outputs']); self.assertIn('card_preview', r['candidate_outputs'])
-        self.assertTrue(Path(r['outputs']['html']).is_file())
+        self.assertEqual(self.built, []); self.assertEqual(r['outputs'], {})
+        self.assertIn('card_preview', r['candidate_outputs']); self.assertIsNone(r['primary_output'])
         self.assertFalse(r['dynamic_verified'])
 
     def test_rejected_card_does_not_integrate(self):
-        p = self.manifest.parent / 'prototype-review.json'; review = load(p); review['decision'] = 'revise'; save(p, review)
-        epath = self.manifest.parent / 'art-evidence.json'; e = load(epath); e['reviews']['prototype'] = ref(p); save(epath, e)
+        change_review(self.manifest.parent, 'prototype', lambda review: review.update(decision='revise'))
         r = self.execute(layers=self.manifest)
         self.assertEqual(r['status'], 'art_rejected'); self.assertFalse(r['ok']); self.assertFalse(r['complete'])
-        self.assertEqual(self.built, ['site']); self.assertEqual(r['next_action']['type'], 'repair_art')
+        self.assertEqual(self.built, []); self.assertEqual(r['next_action']['type'], 'repair_art')
 
     def test_accepted_bound_reviews_allow_integration_not_aesthetic_certification(self):
         r = self.execute(layers=self.manifest)
-        self.assertTrue(r['complete']); self.assertEqual(r['status'], 'files_ready')
-        self.assertEqual(self.built, ['site', 'site-with-card'])
+        self.assertTrue(r['complete'], r); self.assertEqual(r['status'], 'files_ready')
+        self.assertEqual(self.built, ['site-with-card'])
         self.assertTrue(r['art_reviewed_by_host']); self.assertTrue(r['generation_evidence_checked'])
+        self.assertTrue(r['independent_release_review_recorded'])
         self.assertFalse(r['quality_verified']); self.assertFalse(r['generation_provenance_verified'])
         self.assertFalse(r['text_confirmed'])
 
@@ -106,11 +112,20 @@ class DeliveryQualityGateTests(unittest.TestCase):
         self.assertEqual(r['status'], 'dynamic_unverified'); self.assertFalse(r['complete'])
         self.assertTrue(r['art_reviewed_by_host'])
 
-    def test_resuming_preserves_verified_base_html(self):
-        first = self.execute(); path = Path(first['outputs']['html']); before = (path.read_bytes(), path.stat().st_mtime_ns)
+    def test_no_page_is_built_until_the_card_arrives(self):
+        first = self.execute()
+        self.assertEqual(first['status'], 'needs_card'); self.assertEqual(self.built, []); self.assertEqual(first['outputs'], {})
         r = self.execute(layers=self.manifest)
-        self.assertTrue(r['complete']); self.assertTrue(r['stages']['html']['reused'])
-        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        self.assertTrue(r['complete'], r); self.assertEqual(self.built, ['site-with-card']); self.assertNotIn('html', r['outputs'])
+
+    def test_resuming_reuses_the_verified_page(self):
+        for mode, stage, key, options in (('html', 'html', 'html', {}), ('both', 'integration', 'html_with_card', {'layers': self.manifest})):
+            with self.subTest(mode=mode):
+                self.work = self.root / ('run-' + mode)
+                path = Path(self.execute(mode=mode, **options)['outputs'][key]); before = (path.read_bytes(), path.stat().st_mtime_ns)
+                r = self.execute(mode=mode)
+                self.assertTrue(r['complete'], r); self.assertTrue(r['stages'][stage]['reused'])
+                self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
 
     def test_chat_requirement_survives_real_controller_pending_art_resume(self):
         first = self.execute(require_in_chat_preview=True)
@@ -147,7 +162,7 @@ class DeliveryQualityGateTests(unittest.TestCase):
         (self.manifest.parent / 'art-evidence.json').unlink()
         r = self.execute(layers=self.manifest, no_browser=True)
         resume = r['next_action']['resume']
-        self.assertIn('--no-browser', resume); self.assertIn(str(self.manifest), resume)
+        self.assertIn('--no-browser', resume); self.assertIn(str(self.manifest), resume); self.assertIn(str(self.host), resume)
         self.assertIn(str(self.input.resolve()), resume); self.assertIn(str(self.work), resume)
         self.assertFalse(r['next_action']['user_confirmation_required'])
 
@@ -158,7 +173,7 @@ class DeliveryQualityGateTests(unittest.TestCase):
 
     def test_card_only_does_not_build_galaxy(self):
         r = self.execute(mode='card', layers=self.manifest)
-        self.assertTrue(r['complete']); self.assertEqual(self.built, [])
+        self.assertTrue(r['complete'], r); self.assertEqual(self.built, [])
         self.assertNotIn('html', r['outputs']); self.assertIn('card_front', r['outputs'])
 
     def test_template_failure_stays_failure_even_when_art_is_reviewed(self):

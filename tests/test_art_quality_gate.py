@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from twinlight_core.art_quality import (REVIEW_CHECKS, check_evidence, compile_visual_brief, read_json, sha256,
                                        snapshot, validate_design, ArtEvidenceError)
 from twinlight_core.art_typography import typeset, validate_theme
+from visual_v2_fixtures import sign
 
 PERSONA = 'a' * 64
 
@@ -97,11 +98,11 @@ def synthetic_dossier(root: Path):
     for stage, criteria in REVIEW_CHECKS.items():
         (root / (stage + '-inspection.txt')).write_text('TEST DOUBLE visual inspection capture, not an actual visual acceptance.', encoding='utf-8')
         review = {'stage': stage, 'targets': targets[stage], 'observer': 'TEST-REVIEWER', 'observed_at': '2026-10-04T12:00:00Z',
-                  'decision': 'accept', 'checks': {c: {'passed': True, 'observation': 'Synthetic assertion for the specific test criterion: ' + c} for c in criteria},
+                  'decision': 'accept', 'blockers': [], 'checks': {c: {'passed': True, 'observation': 'Synthetic assertion for the specific test criterion: ' + c} for c in criteria},
                   'capture': ref(root / (stage + '-inspection.txt'))}
         if stage == 'final':
             review['views'] = {name: ref(root / (name + '.png')) for name in ('left', 'right', 'mobile')}
-        save(root / (stage + '-review.json'), review)
+        save(root / (stage + '-review.json'), sign(root, review, stage))
         evidence['reviews'][stage] = ref(root / (stage + '-review.json'))
     save(root / 'art-evidence.json', evidence)
     return root / 'layers.json'
@@ -123,7 +124,7 @@ class ArtQualityGateTests(unittest.TestCase):
         e = self.evidence(); e['images'][role]['call'] = ref(p); save(self.root / 'art-evidence.json', e)
 
     def mutate_review(self, stage, mutate):
-        p = self.root / (stage + '-review.json'); doc = read_json(p); mutate(doc); save(p, doc)
+        p = self.root / (stage + '-review.json'); doc = read_json(p); mutate(doc); save(p, sign(self.root, doc, stage))
         e = self.evidence(); e['reviews'][stage] = ref(p); save(self.root / 'art-evidence.json', e)
 
     def rejected(self, code=None):

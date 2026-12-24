@@ -1,6 +1,7 @@
 """SYNTHETIC ONLY: layer/motion contract tests. No personal artwork is approved."""
 import copy
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -120,9 +121,12 @@ class AssistedTests(unittest.TestCase):
         with self.assertRaises(ValueError):extract(self.p,self.sm)
     def test_accepted_native_effects_bytes_reused(self):
         fx=self.root/'native-effects.png';extract(self.p,self.fm).save(fx)
-        self.prepare(effects=fx,effects_mask=None)
-        m=load(self.out/'layers.json');self.assertEqual(sha(fx),sha(self.out/m['assets']['effects']))
-        self.assertTrue(verify_process(self.out/'layer-process.json',self.out/'layers.json',sha(self.p)))
+        for out in (self.out,Path(os.path.relpath(self.root/'relative-layers'))):
+            with self.subTest(out=out.name):
+                self.out=out;self.prepare(effects=fx,effects_mask=None)
+                m=load(out/'layers.json');self.assertEqual(sha(fx),sha(out/m['assets']['effects']))
+                self.assertEqual(load(out/'layer-process.json')['inputs']['effects_assembled']['file'],'sources/effects.png')
+                self.assertTrue(verify_process(out/'layer-process.json',out/'layers.json',sha(self.p)))
     def test_input_revision_never_overwritten(self):
         self.prepare()
         with self.assertRaises(ValueError):self.prepare()

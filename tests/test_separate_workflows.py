@@ -19,6 +19,7 @@ from prepare_card_layers import prepare
 from package_card import package
 from preview_card import preview
 from test_card_art import native_fixture
+from visual_v2_fixtures import brief as art_direction, design
 
 AT = '2026-10-03T00:00:00Z'
 BRIEF = '原创纸本版画风格，一枚有明确造型的折纸罗盘，低饱和蓝绿与细金线，留出上下文字安全区。'
@@ -35,17 +36,22 @@ class SeparateWorkflows(unittest.TestCase):
                           'summarizer': self.data['summarizer'], 'card': copy.deepcopy(self.data['card'])}
         self.card_input = self.root / 'card-input.json'; save(self.card_input, self.card_data)
 
-    def test_html_finishes_without_an_art_prompt_or_card_assets(self):
+    def test_html_without_card_assets_must_be_requested_explicitly(self):
         self.assertTrue(lite.check_text(self.input.read_text())['ok'])
-        report = build_lite(self.data, self.root / 'site', generated_at=AT, confirmed=True)
+        with self.assertRaisesRegex(ContractError, 'No card artwork supplied'):
+            build_lite(self.data, self.root / 'site', generated_at=AT, confirmed=True)
+        self.assertFalse((self.root / 'site').exists())
+        report = build_lite(self.data, self.root / 'site', generated_at=AT, confirmed=True, debug_placeholder=True)
         html = (self.root / 'site/index.html').read_text()
         self.assertTrue(report['ok'])
         self.assertIn(self.data['name'], html)
         self.assertEqual(report['art_mode'], 'placeholder')
+        self.assertTrue(report['debug_only']); self.assertFalse(report['delivery_eligible'])
         self.assertFalse((self.root / 'card').exists())
 
     def test_standalone_card_spec_needs_no_themes_or_html_and_keeps_user_brief(self):
-        brief = self.root / 'art-brief.txt'; brief.write_text(BRIEF)
+        brief = self.root / 'art-direction.json'
+        brief.write_text(art_direction(lite.persona_digest(self.card_data)), encoding='utf-8')
         output = self.root / 'card/spec.json'
         result = subprocess.run([sys.executable, str(ROOT / 'scripts/twinlight.py'),
                                  'card-spec', str(self.card_input), '--art-prompt-file', str(brief),
@@ -53,8 +59,11 @@ class SeparateWorkflows(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         spec = load(output)
         self.assertEqual(spec['persona_digest'], lite.persona_digest(self.data))
-        for role in ['prototype', 'background', 'subject', 'effects']:
-            self.assertIn(BRIEF, spec['prompts'][role])
+        direction = design()
+        self.assertIn(direction['subject']['pose'], spec['prompts']['prototype'])
+        self.assertIn(direction['scene']['setting'], spec['prompts']['prototype'])
+        for role in ['prototype', 'background', 'subject']:
+            self.assertIn(direction['subject']['main_prop'], spec['prompts'][role])
         self.assertFalse(list(self.root.rglob('*.html')))
         self.assertNotIn('themes', read_card_data(self.card_input))
 
@@ -63,17 +72,18 @@ class SeparateWorkflows(unittest.TestCase):
                  Path('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf')]
         font = next((p for p in fonts if p.is_file()), None)
         if font is None: self.skipTest('A local font is required for independent typography')
-        build_lite(self.data, self.root / 'site', generated_at=AT, confirmed=True)
+        build_lite(self.data, self.root / 'site', generated_at=AT, confirmed=True, debug_placeholder=True)
         before = (self.root / 'site/index.html').read_bytes()
         original_input = self.input.read_bytes()
         native_fixture(self.root / 'native', lite.persona_digest(self.card_data))
-        assembled = self.root / 'assembled'
+        assembled = self.root / 'assembled'; owner = lite.persona_digest(self.card_data)
         prepare(self.card_data, self.root / 'native/background.png', self.root / 'native/subject.png',
-                self.root / 'native/effects.png', assembled, font, art_prompt=BRIEF)
+                self.root / 'native/effects.png', assembled, font, art_prompt=art_direction(owner))
         package(assembled / 'layers.json', self.root / 'card.json', self.card_input)
         self.assertEqual(load(self.root / 'card.json')['persona_digest'], lite.persona_digest(self.data))
-        revised = card_spec(self.card_data, generated_at=AT, art_prompt=BRIEF + '改用克制的珍珠光。')
+        revised = card_spec(self.card_data, generated_at=AT, art_prompt=art_direction(owner, lighting='改用克制的珍珠光'))
         self.assertEqual(revised['persona_digest'], lite.persona_digest(self.data))
+        self.assertNotEqual(revised['card_spec_digest'], load(assembled / 'card-spec.json')['card_spec_digest'])
         self.assertEqual((self.root / 'site/index.html').read_bytes(), before)
         self.assertEqual(self.input.read_bytes(), original_input)
         report = build_lite(self.data, self.root / 'site-with-card', generated_at=AT, confirmed=True,

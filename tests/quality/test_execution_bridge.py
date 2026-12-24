@@ -255,6 +255,6 @@ class CommandTransportTests(unittest.TestCase):
     def test_final_preview_hash_field_supported(self):
         e=self.root/'review-evidence.json';save(e,{'version':'review-evidence-1','ok':True,'html_sha256':'a'*64,'runtime':{'webgl_ready':False,'fallback':True}})
         d={'stage':'final','targets':{'preview_sha256':'a'*64}}
-        r,s=attach_runtime_evidence(d,e,self.root);self.assertFalse(r['runtime']['webgl_ready']);self.assertIn(str(e),s)
+        r,s=attach_runtime_evidence(d,e,self.root);self.assertFalse(r['runtime']['webgl_ready']);self.assertIn(str(e.resolve()),s)
 
 if __name__=='__main__':unittest.main()

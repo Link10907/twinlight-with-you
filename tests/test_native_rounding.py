@@ -5,13 +5,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 from PIL import Image,ImageDraw
-from visual_v2_fixtures import dossier,sha256,save,PERSONA,ROOT
+from visual_v2_fixtures import plan,recorded_call,return_image,reviewed_prototype,PERSONA,ROOT,TOOL
 from twinlight_core.canvas_mapping import native_dimensions_allowed,mapping_for,logical_canvas,render_layers,compose_layers
-from twinlight_core.generation_plan import write_plan,register_image,revalidate_image
+from twinlight_core.generation_plan import revalidate_image
 from twinlight_core.visual_contract import VisualContractError
-
-CAPS={'version':'image-capabilities-1','image_generation':True,'reference_images':True,'native_transparency':True,
-      'source':'SYNTHETIC native rounding tests only','native_canvases':[[600,800]]}
 
 
 class RoundingPolicyTests(unittest.TestCase):
@@ -43,20 +40,23 @@ class RoundingPolicyTests(unittest.TestCase):
 class NativeReturnTests(unittest.TestCase):
     def setUp(self):
         tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup);self.root=Path(tmp.name).resolve()
-        dossier(self.root)
-        self.plan=self.root/'generation-plan.json'
-        write_plan(self.root/'art-direction.json',self.root,phase='layers',capabilities=CAPS)
-        self.raw=self.root/'synthetic-response.txt';self.raw.write_text('SYNTHETIC returned artifact rounding-one')
+        reviewed_prototype(self.root);plan(self.root,'layers')
         self.image=self.root/'returned.png';im=Image.new('RGBA',(601,799));ImageDraw.Draw(im).ellipse((100,150,500,700),fill=(180,120,90,255));im.save(self.image)
 
     def register(self):
-        return register_image(self.plan,'subject',self.image,self.raw,tool='SYNTHETIC-TEST-ADAPTER',call_id='rounding1',artifact_id='rounding-one')
+        return return_image(self.root,'subject',self.image,'rounding-one')
+
+    def attempts(self):
+        return [a for a in json.loads((self.root/'art-evidence.json').read_text())['attempts'] if a['role']=='subject']
+
+    def revalidate(self,key,tool=TOOL):
+        return revalidate_image(self.root/'generation-plan.json',key,tool=tool,call_id='TEST-rounding-one',artifact_id='rounding-one')
 
     def test_one_pixel_native_return_records_true_size_and_preserves_bytes(self):
         original=self.image.read_bytes();r=self.register();self.assertTrue(r['ok'],r)
         self.assertEqual(r['returned_canvas'],[601,799]);self.assertEqual(r['requested_canvas'],[600,800])
         self.assertEqual((self.root/'subject.png').read_bytes(),original)
-        e=json.loads((self.root/'art-evidence.json').read_text());call=json.loads((self.root/e['images']['subject']['call']['file']).read_text())
+        _,call=recorded_call(self.root,'subject')
         self.assertEqual(call['response']['canvas'],[601,799]);self.assertFalse(call['response']['canvas_mapping']['source_pixels_modified'])
         self.assertEqual(json.loads((self.root/'layers.json').read_text())['canvas_mapping']['native_edit_roles'],['subject'])
 
@@ -64,23 +64,23 @@ class NativeReturnTests(unittest.TestCase):
         im=Image.new('RGBA',(602,800));ImageDraw.Draw(im).ellipse((100,150,500,700),fill='white');im.save(self.image)
         r=self.register();self.assertFalse(r['ok']);self.assertEqual(r['error_code'],'canvas_mismatch')
         self.assertEqual(r['returned_canvas'],[602,800])
-        e=json.loads((self.root/'art-evidence.json').read_text());attempt=e['attempts'][-1]
+        attempt,=self.attempts()
         self.assertEqual((self.root/attempt['image']['file']).read_bytes(),self.image.read_bytes())
-        with self.assertRaises(VisualContractError):
-            revalidate_image(self.plan,attempt['key'],tool='wrong-tool',call_id='rounding1',artifact_id='rounding-one')
+        with self.assertRaises(VisualContractError) as failure:self.revalidate(attempt['key'],tool='wrong-tool')
+        self.assertEqual(failure.exception.code,'revalidation_source')
 
     def test_policy_revalidation_preserves_original_rejection_and_attempt_count(self):
         with patch('twinlight_core.generation_plan.native_dimensions_allowed',return_value=False):
             r=self.register()
-        self.assertFalse(r['ok']);e=json.loads((self.root/'art-evidence.json').read_text());before=e['attempts'][-1].copy()
-        result=revalidate_image(self.plan,before['key'],tool='SYNTHETIC-TEST-ADAPTER',call_id='rounding1',artifact_id='rounding-one')
+        self.assertFalse(r['ok']);before,=self.attempts()
+        result=self.revalidate(before['key'])
         self.assertTrue(result['ok'],result);self.assertFalse(result['new_image_call'])
-        e=json.loads((self.root/'art-evidence.json').read_text());self.assertEqual(len(e['attempts']),1)
-        for key,value in before.items():self.assertEqual(e['attempts'][0][key],value)
-        self.assertTrue(e['attempts'][0]['revalidations'][0]['original_rejection_preserved'])
+        after,=self.attempts()
+        for key,value in before.items():self.assertEqual(after[key],value)
+        self.assertTrue(after['revalidations'][0]['original_rejection_preserved'])
         self.assertEqual((self.root/'subject.png').read_bytes(),self.image.read_bytes())
-        with self.assertRaises(VisualContractError):
-            revalidate_image(self.plan,before['key'],tool='SYNTHETIC-TEST-ADAPTER',call_id='rounding1',artifact_id='rounding-one')
+        with self.assertRaises(VisualContractError) as failure:self.revalidate(before['key'])
+        self.assertEqual(failure.exception.code,'revalidation_duplicate')
 
     def test_assembly_preserves_native_bytes_and_renders_only_logical_canvas(self):
         from prepare_card_layers import prepare

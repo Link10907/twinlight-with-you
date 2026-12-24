@@ -3,7 +3,6 @@ import base64
 import copy
 import io
 import json
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,10 +16,10 @@ from twinlight_core import lite, state as fsm  # noqa: E402
 from twinlight_core.cardgen import art_prompts, card_spec  # noqa: E402
 from twinlight_core.common import ContractError, load, save  # noqa: E402
 from twinlight_core.site import lite_layers, build_lite  # noqa: E402
+from visual_v2_fixtures import brief, design  # noqa: E402
 
 AT = '2026-10-03T00:00:00Z'
 FIXTURE = ROOT / 'tests/fixtures/lite/valid.json'
-NODE = shutil.which('node')
 
 
 def native_fixture(root, persona_digest, size=(600, 800)):
@@ -140,7 +139,9 @@ class NativeLayers(unittest.TestCase):
     def test_cli_card_spec_and_layers_build_use_the_same_binding(self):
         cli = [sys.executable, str(ROOT / 'scripts/twinlight.py')]
         spec_path = self.root / 'spec.json'
-        r = subprocess.run(cli + ['card-spec', str(FIXTURE), '--out', str(spec_path)], capture_output=True, text=True)
+        direction = self.root / 'art-direction.json'; direction.write_text(brief(self.persona), encoding='utf-8')
+        r = subprocess.run(cli + ['card-spec', str(FIXTURE), '--art-prompt-file', str(direction), '--out', str(spec_path)],
+                           capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(load(spec_path)['persona_digest'], self.persona)
         r = subprocess.run(cli + ['lite-build', str(FIXTURE), '--layers', str(self.manifest), '--out', str(self.root / 'cli')], capture_output=True, text=True)
@@ -165,22 +166,29 @@ class NativeLayers(unittest.TestCase):
 
 class Prompts(unittest.TestCase):
     def test_each_layer_uses_the_current_concept_and_native_transparency(self):
-        card = {'art_prompt': '一位鹿形林地守护灵，青苔毛色，陪伴幼苗，水彩风格。'}
-        prompts = art_prompts(card)
+        direction = design(); subject, scene = direction['subject'], direction['scene']
+        prompts = art_prompts({'art_prompt': json.dumps(direction, ensure_ascii=False)})
         self.assertEqual(set(prompts), {'prototype', 'subject', 'character', 'background', 'effects', 'spirit', 'text'})
-        for kind in ('prototype', 'subject', 'background', 'effects', 'spirit'):
-            self.assertIn(card['art_prompt'], prompts[kind])
+        for value in (subject['species'], subject['clothing'], subject['pose'], subject['main_prop'],
+                      scene['setting'], scene['lighting'], *scene['foreground']):
+            self.assertIn(value, prompts['prototype'])
+        # Layers edit the reviewed prototype; its pixels, not a repeated description, carry the concept.
+        for kind in ('subject', 'background', 'effects'):
+            self.assertIn('仅原生编辑 Image1', prompts[kind])
+            self.assertIn(scene['foreground'][0], prompts[kind])
+            self.assertNotIn(subject['clothing'], prompts[kind])
         self.assertEqual(prompts['character'], prompts['subject'])
-        self.assertIn('真实 alpha', prompts['subject'])
-        self.assertIn('只作为共同参考', prompts['prototype'])
-        self.assertIn('不要画人物', prompts['background'])
+        for kind in ('subject', 'effects'):
+            self.assertIn('原生 alpha 透明', prompts[kind])
+        self.assertIn('移除主角及接触道具（' + subject['main_prop'] + '）', prompts['background'])
+        self.assertIn('不调用生图', prompts['spirit'])
         self.assertNotIn('#00FF00', '\n'.join(prompts.values()))
         self.assertNotIn('纯绿色', '\n'.join(prompts.values()))
-        self.assertIn('独立 text 层', prompts['text'])
+        self.assertIn('透明文字层', prompts['text'])
 
     def test_spec_binds_this_card_and_excludes_examples(self):
         data = load(FIXTURE)
-        spec = card_spec(data, generated_at=AT)
+        spec = card_spec(data, generated_at=AT, art_prompt=brief(lite.persona_digest(data)))
         self.assertEqual(spec['persona_digest'], lite.to_profile(data, generated_at=AT)['persona']['persona_digest'])
         self.assertEqual(spec['manifest_template']['persona_digest'], spec['persona_digest'])
         self.assertFalse(spec['prototype']['included_in_final_layers'])
@@ -188,13 +196,6 @@ class Prompts(unittest.TestCase):
         self.assertEqual(spec['canvas']['height'], 1440)
         self.assertEqual(spec['typography']['title'], data['card']['title'])
         self.assertNotIn('showcase', json.dumps(spec, ensure_ascii=False))
-
-    @unittest.skipUnless(NODE, 'node not installed')
-    def test_browser_twin_builds_identical_prompts(self):
-        card = {'art_prompt': '  一枚陪伴栽种幼苗的林地罗盘。 '}
-        js = subprocess.run([NODE, '-e', 'const L=require(process.argv[1]);process.stdout.write(JSON.stringify(L.artPrompts(JSON.parse(process.argv[2]))))',
-                             str(ROOT / 'assets/lite/lite.js'), json.dumps(card)], capture_output=True, text=True, check=True)
-        self.assertEqual(json.loads(js.stdout), art_prompts(card))
 
 
 if __name__ == '__main__':

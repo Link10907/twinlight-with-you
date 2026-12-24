@@ -1,17 +1,24 @@
 """Contract tests only. Synthetic fixtures are not image-model performance claims."""
 import copy,json,sys,tempfile,unittest
+from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import patch
 from PIL import Image
-from visual_v2_fixtures import design,images,dossier,save,ref,ROOT,PERSONA
+from visual_v2_fixtures import (design,images,dossier,save,ref,host,PERSONA,open_run,capabilities,plan,reserve,
+                                return_image,recorded_call,change_review)
 from twinlight_core.visual_contract import *
-from twinlight_core.generation_plan import write_plan,register_image,check_capabilities,bind_review,bind_composite,repair_plan
+from twinlight_core.card_context import preset
+from twinlight_core.generation_plan import write_plan,bind_review,bind_composite,repair_plan
 from twinlight_core.art_quality import check_evidence,snapshot
 
-CAPS={'version':'image-capabilities-1','image_generation':True,'reference_images':True,'native_transparency':True,
-      'source':'SYNTHETIC capability fixture for unit tests only.','native_canvases':[[600,800],[300,400]]}
+CAPS={**host()['image'],'native_canvases':[[600,800],[300,400]]}
 
-class VisualContractTests(unittest.TestCase):
+class ContractCase(unittest.TestCase):
+    @contextmanager
+    def refused(self,code):
+        with self.assertRaises(ValueError) as failure:yield
+        self.assertEqual(getattr(failure.exception,'code',None),code,failure.exception)
+
+class VisualContractTests(ContractCase):
     def test_distinct_versioned_styles_include_collector_default(self):
         styles=catalog();self.assertGreaterEqual(len(styles),5);self.assertEqual(len({s['visual_language'] for s in styles}),len(styles));self.assertEqual(default_style()['id'],DEFAULT_STYLE)
     def test_every_style_resolves(self):
@@ -72,16 +79,18 @@ class VisualContractTests(unittest.TestCase):
         d=design();d['selection_reason']='INTERNAL_PRIVATE_PROSE that must not reach the drawing model.'
         d['subject']['selection_basis']='INTERNAL_PRIVATE_BASIS for a synthetic fixture only.'
         self.assertNotIn('INTERNAL_PRIVATE',str(visual_keywords(d)));self.assertNotIn('INTERNAL_PRIVATE',subject_prompt(d))
-    def test_background_excludes_subject_and_prop(self):
-        d=design();p=visual_brief(d,'background');self.assertNotIn('齐耳',p);self.assertNotIn('纸鹤',p);self.assertNotIn('女性',p)
+    def test_background_names_the_prop_only_to_remove_it(self):
+        d=design();p=visual_brief(d,'background');self.assertNotIn('齐耳',p);self.assertNotIn('女性',p)
+        self.assertEqual(p.count('纸鹤'),1);self.assertIn('移除主角及接触道具（一只折叠纸鹤）',p)
     def test_effects_exclude_subject_setting(self):
         d=design();p=visual_brief(d,'effects');self.assertNotIn('纸鹤',p);self.assertNotIn('石台',p);self.assertIn('两片',p)
-    def test_subject_excludes_whole_scene(self):
-        p=visual_brief(design(),'subject');self.assertNotIn('浅灰墙',p);self.assertIn('齐耳',p)
+    def test_subject_excludes_scene_and_takes_appearance_from_the_prototype(self):
+        p=visual_brief(design(),'subject');self.assertNotIn('浅灰墙',p);self.assertNotIn('齐耳',p)
+        self.assertIn('只保留主角及接触道具（一只折叠纸鹤）',p);self.assertIn('Image1 是唯一已审查原型',p)
     def test_title_identity_prose_never_compiled(self):
         d=design();p=layer_prompt(d,'prototype',(600,800));self.assertNotIn('系统织星者',p);self.assertNotIn(d['subject']['selection_basis'],p)
     def test_plain_wordless_prototype(self):
-        p=layer_prompt(design(),'prototype',(600,800));self.assertIn('600',p);self.assertIn('不要',p);self.assertIn('文字',p)
+        p=layer_prompt(design(),'prototype',(600,800));self.assertIn('600×800',p);self.assertIn('仅画一幅无字连续插画',p);self.assertIn('不画文字、边框',p)
     def test_no_crop_to_fake_canvas(self):
         with self.assertRaises(VisualContractError):layer_prompt(design(),'prototype',(1024,1536))
     def test_missing_photo_not_a_likeness(self):
@@ -98,23 +107,25 @@ class VisualContractTests(unittest.TestCase):
         d=design(style=DEFAULT_STYLE)
         self.assertEqual(style_binding(d)['reference_sha256'],[r['sha256'] for r in refs])
         self.assertEqual(d['reference_basis'],'text_only');self.assertFalse(d['reference_consent'])
-    def test_collector_all_drawing_roles_keep_quality_and_geometry(self):
-        d=design(style=DEFAULT_STYLE)
-        for role in ('prototype','background','subject','effects'):
+    def test_collector_prototype_sets_the_finish_and_layers_only_keep_its_geometry(self):
+        d=design(style=DEFAULT_STYLE);finish=preset(d['style']);p=layer_prompt(d,'prototype',(600,800))
+        for text in finish.values():self.assertIn(text,p)
+        self.assertIn('避开底部28%',p)
+        for role in ('background','subject','effects'):
             p=layer_prompt(d,role,(600,800))
-            self.assertIn('典藏卡共同几何约束',p);self.assertIn('精绘',p);self.assertIn('style_only',p)
-            if role != 'prototype':self.assertIn('composition',p);self.assertIn('不得重新设计',p)
+            self.assertIn('保持原构图、姿态、位置、大小、材质和光线，不重新创作',p)
+            for text in finish.values():self.assertNotIn(text,p)
     def test_native_layer_edits_preserve_canvas_and_assign_foreground_once(self):
         d=design(style=DEFAULT_STYLE)
         background=layer_prompt(d,'background',(600,800));subject=layer_prompt(d,'subject',(600,800))
         effects=layer_prompt(d,'effects',(600,800))
         for text in (background,subject,effects):
-            self.assertIn('唯一输入 Image1',text);self.assertIn('原生编辑',text)
-            self.assertIn('禁止自动紧边裁切',text);self.assertIn('右下角两片',text)
+            self.assertIn('仅原生编辑 Image1',text);self.assertIn('保留完整画布和透明边距，不裁切、缩放、居中或移动',text)
             self.assertNotIn('黑色齐耳短发',text)
-        self.assertIn('同时删除',background);self.assertIn('不得重复保留 effects 前景',background)
-        self.assertIn('头顶到上缘',subject);self.assertIn('只保留原图中的主体',subject)
-        self.assertIn('严格保持每块元素的原位置',effects)
+        leaves='右下角两片小而清晰的叶子'
+        self.assertIn('移除近景（'+leaves+'）',background);self.assertIn('不得留人影或重复近景',background)
+        self.assertIn('只保留主角及接触道具',subject);self.assertIn('移除环境与近景（'+leaves+'）',subject)
+        self.assertIn('只保留指定近景（'+leaves+'）的原位置与轮廓',effects)
     def test_collector_requires_quality_parity_reviews(self):
         for stage in ('prototype','composite','final'):
             checks=review_checks(design(style=DEFAULT_STYLE),stage,())
@@ -123,33 +134,33 @@ class VisualContractTests(unittest.TestCase):
         d=design(style=DEFAULT_STYLE);d['typography'].pop('layout')
         with self.assertRaises(VisualContractError):validate_design(d)
 
-class PlanTests(unittest.TestCase):
+class PlanTests(ContractCase):
     def setUp(self):
         t=tempfile.TemporaryDirectory();self.addCleanup(t.cleanup);self.root=Path(t.name);self.src=self.root/'sources';images(self.src)
-        self.d=self.root/'design.json';save(self.d,design());self.out=self.root/'art'
+        self.d=self.root/'design.json';save(self.d,design());self.out=self.root/'art';self.run_folder=open_run(self.out)
     def make(self):
         return write_plan(self.d,self.out,canvas=(600,800),capabilities=CAPS)
-    def record(self,role='prototype',file=None,ident='one'):
-        raw=self.root/(ident+'.txt');raw.write_text('SYNTHETIC response artifact '+ident)
-        return register_image(self.out/'generation-plan.json',role,file or self.src/(role+'.png'),raw,tool='SYNTHETIC-TEST-ADAPTER',call_id='TEST-'+ident,artifact_id=ident)
+    def record(self,role='prototype',file=None,ident='one',**options):
+        return return_image(self.out,role,file or self.src/(role+'.png'),ident,**options)
     def test_plan_without_capabilities_is_not_ready(self):
         p=write_plan(self.d,self.out);self.assertFalse(p['ready_for_image_call']);self.assertFalse(p['image_generation_performed'])
     def test_only_prototype_job_initially(self):
         p=self.make();self.assertEqual([j['role'] for j in p['jobs']],['prototype'])
     def test_layers_require_actual_prototype_review(self):
         self.make();self.record()
-        with self.assertRaises(VisualContractError):write_plan(self.d,self.out,phase='layers',capabilities=CAPS)
+        with self.refused('prototype_not_reviewed'):write_plan(self.d,self.out,phase='layers',capabilities=CAPS)
     def test_false_capability_blocks(self):
         c={**CAPS,'native_transparency':False}
-        with self.assertRaises(VisualContractError):write_plan(self.d,self.out,canvas=(600,800),capabilities=c)
+        with self.refused('capability_unavailable'):write_plan(self.d,self.out,canvas=(600,800),capabilities=c)
     def test_unsupported_native_canvas_blocks(self):
-        with self.assertRaises(VisualContractError):write_plan(self.d,self.out,canvas=(900,1200),capabilities=CAPS)
+        with self.refused('native_canvas_unavailable'):write_plan(self.d,self.out,canvas=(900,1200),capabilities=CAPS)
     def test_real_bytes_preserved_not_resampled(self):
         self.make();r=self.record();self.assertTrue(r['ok']);self.assertEqual((self.out/'prototype.png').read_bytes(),(self.src/'prototype.png').read_bytes())
         self.assertFalse(r['art_approved']);self.assertFalse(r['generation_provenance_verified'])
     def test_wrong_phase_rejected(self):
         self.make()
-        with self.assertRaises(VisualContractError):self.record('subject')
+        with self.refused('wrong_phase'):reserve(self.out,'subject')
+        with self.refused('wrong_phase'):self.record('subject',dispatch_path=None)
     def test_actual_different_native_prototype_canvas_is_recorded(self):
         self.make();image=self.src/'smaller.png';Image.new('RGB',(300,400)).save(image);r=self.record(file=image)
         self.assertEqual(r['returned_canvas'],[300,400]);self.assertEqual(r['requested_canvas'],[600,800])
@@ -159,22 +170,25 @@ class PlanTests(unittest.TestCase):
     def test_three_attempt_limit(self):
         self.make();image=self.src/'bad.png';Image.new('RGB',(10,10)).save(image)
         for i in range(3):self.assertFalse(self.record(file=image,ident=str(i))['ok'])
-        with self.assertRaises(VisualContractError):self.record(file=image,ident='four')
+        with self.refused('retry_limit'):self.record(file=image,ident='four')
+        # The card keeps its own count, so another run cannot restart it.
+        (self.run_folder/'production-attempts.json').unlink()
+        with self.refused('retry_limit'):self.record(file=image,ident='four')
     def test_duplicate_call_not_new_attempt(self):
         self.make();self.record()
-        with self.assertRaises(VisualContractError):self.record()
+        with self.refused('duplicate_tool_output'):self.record()
     def test_prompt_mutation_rejected(self):
-        self.make();(self.out/'prompts/prototype.txt').write_text('Changed')
-        with self.assertRaises(VisualContractError):self.record()
+        self.make();call=reserve(self.out,'prototype');(self.out/'prompts/prototype.txt').write_text('Changed')
+        with self.refused('prompt_changed'):self.record(dispatch_path=call)
     def test_design_mutation_rejected(self):
-        self.make();d=design();d['subject']['expression']='皱眉闭眼';save(self.out/'art-direction.json',d)
-        with self.assertRaises(VisualContractError):self.record()
+        self.make();call=reserve(self.out,'prototype');d=design();d['subject']['expression']='皱眉闭眼';save(self.out/'art-direction.json',d)
+        with self.refused('design_changed'):self.record(dispatch_path=call)
     def test_no_python_drawings_as_image_tool(self):
-        self.make();raw=self.root/'raw';raw.write_text('artifact')
-        with self.assertRaises(VisualContractError):register_image(self.out/'generation-plan.json','prototype',self.src/'prototype.png',raw,tool='Pillow',call_id='x',artifact_id='artifact')
+        self.make()
+        with self.refused('not_image_tool'):self.record(tool='Pillow')
     def test_record_missing_response_id_rejected(self):
-        self.make();raw=self.root/'raw';raw.write_text('different')
-        with self.assertRaises(VisualContractError):register_image(self.out/'generation-plan.json','prototype',self.src/'prototype.png',raw,tool='TEST',call_id='x',artifact_id='absent')
+        self.make()
+        with self.refused('response_mismatch'):self.record(artifact_id='absent')
     def test_default_style_reference_is_copied_and_passed_as_tool_argument(self):
         save(self.d,design(style=DEFAULT_STYLE));p=self.make();j=p['jobs'][0]
         self.assertTrue(j['reference_images']);self.assertEqual(len(j['reference_images']),len(j['referenced_image_paths']))
@@ -182,52 +196,48 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(ref['purpose'],'style_only');self.assertEqual(sha256(Path(path)),ref['sha256'])
             self.assertEqual((self.out/ref['file']).resolve(),Path(path));self.assertIn(ref['sha256'],j['reference_sha256'])
         self.record()
-        evidence=json.loads((self.out/'art-evidence.json').read_text())
-        call=json.loads((self.out/evidence['images']['prototype']['call']['file']).read_text())
+        _,call=recorded_call(self.out,'prototype')
         self.assertEqual(call['request']['reference_images'],j['reference_images'])
     def test_missing_default_style_image_cannot_be_registered(self):
-        save(self.d,design(style=DEFAULT_STYLE));p=self.make()
+        save(self.d,design(style=DEFAULT_STYLE));p=self.make();call=reserve(self.out,'prototype')
         (self.out/p['jobs'][0]['reference_images'][0]['file']).unlink()
-        with self.assertRaises(VisualContractError):self.record()
+        with self.refused('reference_changed'):self.record(dispatch_path=call)
     def test_removed_default_style_binding_cannot_be_registered(self):
-        save(self.d,design(style=DEFAULT_STYLE));p=self.make()
+        save(self.d,design(style=DEFAULT_STYLE));p=self.make();call=reserve(self.out,'prototype')
         p['jobs'][0]['reference_images']=[];p['jobs'][0]['reference_sha256']=[];save(self.out/'generation-plan.json',p)
-        with self.assertRaises(VisualContractError):self.record()
+        with self.refused('style_reference_missing'):self.record(dispatch_path=call)
     def test_prompt_only_canvas_records_native_output_without_invented_size_support(self):
-        caps={**CAPS,'native_canvases':[],'canvas_selection':'prompt_only'}
-        p=write_plan(self.d,self.out,capabilities=caps)
+        open_run(self.out,native_canvases=[],canvas_selection='prompt_only')
+        p=write_plan(self.d,self.out,capabilities=capabilities(self.out))
         self.assertTrue(p['ready_for_image_call']);self.assertEqual(p['canvas_policy'],'observe_native_prototype_then_freeze')
         r=self.record();self.assertEqual(r['returned_canvas'],[600,800]);self.assertEqual(r['requested_canvas'],[1080,1440])
 
-class EvidenceV2Tests(unittest.TestCase):
+class EvidenceV2Tests(ContractCase):
     def setUp(self):
         t=tempfile.TemporaryDirectory();self.addCleanup(t.cleanup);self.root=Path(t.name)/'art';self.manifest=dossier(self.root)
     def check(self):return check_evidence(self.manifest,PERSONA,front=self.root/'front.png',preview=self.root/'preview.html')
     def test_v2_synthetic_dossier_passes_contract_not_certification(self):
         r=self.check();self.assertTrue(r['ok'],r);self.assertFalse(r['quality_verified']);self.assertFalse(r['generation_provenance_verified'])
     def test_style_change_invalidates_review(self):
-        d=json.loads((self.root/'art-direction.json').read_text());d['style']['id']='paper-craft-story';save(self.root/'art-direction.json',d);self.assertFalse(self.check()['ok'])
+        d=json.loads((self.root/'art-direction.json').read_text());d['style']['id']='paper-craft-story';save(self.root/'art-direction.json',d)
+        r=self.check();self.assertFalse(r['ok']);self.assertEqual(r['errors'][0]['code'],'hash_mismatch')
     def test_missing_specific_subject_review_blocks(self):
-        p=self.root/'prototype-review.json';r=json.loads(p.read_text());del r['checks']['concrete_subject'];save(p,r)
-        e=json.loads((self.root/'art-evidence.json').read_text());e['reviews']['prototype']=ref(p);save(self.root/'art-evidence.json',e)
-        self.assertFalse(self.check()['ok'])
+        change_review(self.root,'prototype',lambda r:r['checks'].pop('concrete_subject'))
+        r=self.check();self.assertFalse(r['ok']);self.assertEqual(r['errors'][0]['code'],'incomplete_review')
     def test_compile_layers_after_bound_prototype_review(self):
-        p=write_plan(self.root/'art-direction.json',self.root,phase='layers',capabilities=CAPS)
+        p=plan(self.root,'layers')
         self.assertEqual([j['role'] for j in p['jobs']],['background','subject','effects']);self.assertTrue(p['prototype'])
         for job in p['jobs']:
             self.assertEqual(job['operation'],'image_edit');self.assertEqual(job['edit_base'],p['prototype'])
             self.assertEqual(job['coordinate_policy'],'preserve_full_canvas')
             self.assertEqual(job['reference_images'],[{**p['prototype'],'purpose':'composition'}])
             self.assertEqual(job['referenced_image_paths'],[str((self.root/'prototype.png').resolve())])
-            self.assertTrue((self.root/job['prompt']['file']).read_text().startswith('EXPLICIT LAYER OWNERSHIP'))
-            self.assertIn('右下角两片',job['ownership_instruction'])
+            text=(self.root/job['prompt']['file']).read_text()
+            self.assertEqual(text,layer_prompt(design(),job['role'],(600,800))+'\n')
+            self.assertTrue(text.startswith('仅原生编辑 Image1，输出一张 '+job['role']+' 图层'));self.assertIn('右下角两片',text)
     def test_native_layer_call_binds_current_prototype_edit_intent(self):
-        write_plan(self.root/'art-direction.json',self.root,phase='layers',capabilities=CAPS)
-        raw=self.root/'returned.txt';raw.write_text('SYNTHETIC returned edit artifact edit-one')
-        r=register_image(self.root/'generation-plan.json','subject',self.root/'subject.png',raw,tool='SYNTHETIC-TEST-ADAPTER',call_id='edit1',artifact_id='edit-one')
-        self.assertTrue(r['ok'],r)
-        e=json.loads((self.root/'art-evidence.json').read_text())
-        call=json.loads((self.root/e['images']['subject']['call']['file']).read_text())
+        plan(self.root,'layers');r=return_image(self.root,'subject',ident='edit-one');self.assertTrue(r['ok'],r)
+        _,call=recorded_call(self.root,'subject');self.assertEqual(call['response']['artifact_id'],'edit-one')
         self.assertEqual(call['request']['operation'],'image_edit')
         self.assertEqual(call['request']['edit_base'],ref(self.root/'prototype.png'))
         self.assertEqual(call['request']['coordinate_policy'],'preserve_full_canvas')
@@ -236,64 +246,52 @@ class EvidenceV2Tests(unittest.TestCase):
         result=check_evidence(self.manifest,PERSONA,stage='composite')
         self.assertTrue(result['ok'],result)
     def test_layer_edit_rejects_extra_style_reference_before_registering_output(self):
-        p=write_plan(self.root/'art-direction.json',self.root,phase='layers',capabilities=CAPS)
+        p=plan(self.root,'layers');call=reserve(self.root,'background')
         job=p['jobs'][0];job['reference_images'].append({**p['prototype'],'purpose':'style_only'})
         job['reference_sha256'].append(p['prototype']['sha256']);save(self.root/'generation-plan.json',p)
-        raw=self.root/'returned.txt';raw.write_text('SYNTHETIC extra reference')
-        with self.assertRaises(VisualContractError) as failure:
-            register_image(self.root/'generation-plan.json','background',self.root/'background.png',raw,tool='SYNTHETIC-TEST-ADAPTER',call_id='extra',artifact_id='reference')
-        self.assertEqual(failure.exception.code,'edit_reference')
+        with self.refused('edit_reference'):return_image(self.root,'background',ident='extra-reference',dispatch_path=call)
     def test_repair_preserves_identity_history_other_layers_and_valid_base_prompt(self):
-        plan=write_plan(self.root/'art-direction.json',self.root,phase='layers',capabilities=CAPS)
-        e=json.loads((self.root/'art-evidence.json').read_text())
-        e['attempts']=[{'role':'subject','key':'TEST-rejected-1','status':'rejected'},
-                       {'role':'subject','key':'TEST-rejected-2','status':'rejected'}]
-        save(self.root/'art-evidence.json',e);evidence_before=(self.root/'art-evidence.json').read_bytes()
+        first=plan(self.root,'layers')
+        # The dossier already used one subject call; this return is the second, and is rejected.
+        bad=self.root/'cropped.png';Image.new('RGBA',(300,400)).save(bad)
+        self.assertEqual(return_image(self.root,'subject',bad,'cropped')['error_code'],'canvas_mismatch')
+        evidence_before=(self.root/'art-evidence.json').read_bytes()
         instruction='Observed retained foreground: remove both right-corner leaves entirely; preserve the shirt, hands and paper crane at their original positions.'
         result=repair_plan(self.root/'generation-plan.json','subject',instruction)
         self.assertEqual(result['attempts_used'],2);self.assertEqual(result['attempts_remaining'],1)
         current=json.loads((self.root/'generation-plan.json').read_text())
         for key in ('persona_digest','design','style_binding','prototype','canvas'):
-            self.assertEqual(current[key],plan[key])
+            self.assertEqual(current[key],first[key])
         self.assertEqual((self.root/'art-evidence.json').read_bytes(),evidence_before)
-        self.assertEqual(current['jobs'][0],plan['jobs'][0]);self.assertEqual(current['jobs'][2],plan['jobs'][2])
+        self.assertEqual(current['jobs'][0],first['jobs'][0]);self.assertEqual(current['jobs'][2],first['jobs'][2])
         subject=current['jobs'][1];text=(self.root/subject['prompt']['file']).read_text()
-        self.assertTrue(text.startswith('LATEST OBSERVED FAILURE'));self.assertIn(instruction,text)
-        self.assertIn(layer_prompt(design(),'subject',(600,800)),text)
-        self.assertNotEqual(subject['prompt']['sha256'],plan['jobs'][1]['prompt']['sha256'])
-        raw=self.root/'repair-return.txt';raw.write_text('SYNTHETIC third artifact repair-final')
-        r=register_image(self.root/'generation-plan.json','subject',self.root/'subject.png',raw,tool='SYNTHETIC-TEST-ADAPTER',call_id='repair3',artifact_id='repair-final')
-        self.assertTrue(r['ok'],r)
-        e=json.loads((self.root/'art-evidence.json').read_text())
-        call=json.loads((self.root/e['images']['subject']['call']['file']).read_text())
-        self.assertEqual(call['request']['repair_instruction'],instruction)
+        self.assertEqual(text,layer_prompt(design(),'subject',(600,800))+'\n本轮仅修：'+instruction+'\n')
+        self.assertNotEqual(subject['prompt']['sha256'],first['jobs'][1]['prompt']['sha256'])
+        r=return_image(self.root,'subject',ident='repair-final');self.assertTrue(r['ok'],r)
+        _,call=recorded_call(self.root,'subject');self.assertEqual(call['request']['repair_instruction'],instruction)
         snapshot(self.manifest,PERSONA,stage='composite')
-        with self.assertRaises(VisualContractError) as failure:
-            repair_plan(self.root/'generation-plan.json','subject',instruction)
-        self.assertEqual(failure.exception.code,'retry_limit')
+        with self.refused('retry_limit'):repair_plan(self.root/'generation-plan.json','subject',instruction)
     def test_repair_rejects_prompt_tampering_and_wrong_phase(self):
-        plan=write_plan(self.root/'art-direction.json',self.root,phase='layers',capabilities=CAPS)
-        prompt=self.root/plan['jobs'][1]['prompt']['file'];prompt.write_text('Unregistered prompt mutation')
-        with self.assertRaises(VisualContractError) as failure:
+        p=plan(self.root,'layers')
+        prompt=self.root/p['jobs'][1]['prompt']['file'];prompt.write_text('Unregistered prompt mutation')
+        with self.refused('prompt_changed'):
             repair_plan(self.root/'generation-plan.json','subject','Remove only the retained foreground objects.')
-        self.assertEqual(failure.exception.code,'prompt_changed')
-        with self.assertRaises(VisualContractError) as failure:
+        with self.refused('repair_phase'):
             repair_plan(self.root/'generation-plan.json','prototype','This must never turn a layer repair into a new prototype.')
-        self.assertEqual(failure.exception.code,'repair_phase')
     def test_repair_requires_bounded_actual_feedback(self):
-        write_plan(self.root/'art-direction.json',self.root,phase='layers',capabilities=CAPS)
-        for bad in ('', 'fix', 'x'*2501, 'remove\x00foreground'):
-            with self.assertRaises(VisualContractError) as failure:
-                repair_plan(self.root/'generation-plan.json','subject',bad)
-            self.assertEqual(failure.exception.code,'repair_instruction')
+        plan(self.root,'layers')
+        for bad in ('', 'fix', 'x'*241, 'remove\x00foreground'):
+            with self.refused('repair_instruction'):repair_plan(self.root/'generation-plan.json','subject',bad)
     def test_composite_binding_rejects_lettered_front(self):
-        with self.assertRaises(VisualContractError):bind_composite(self.manifest,self.root/'front.png')
+        with self.refused('wrong_composite'):bind_composite(self.manifest,self.root/'front.png')
     def test_composite_binding_matches_actual_pixels(self):
         r=bind_composite(self.manifest,self.root/'composite.png');self.assertTrue(r['ok']);self.assertFalse(r['reviewed'])
     def test_pending_review_cannot_be_bound(self):
-        p=self.root/'prototype-review.json';r=json.loads(p.read_text());r['decision']='pending';save(p,r)
-        with self.assertRaises(ValueError):bind_review(self.manifest,p)
+        p=change_review(self.root,'prototype',lambda r:r.update(decision='pending'))
+        with self.refused('pending_review'):bind_review(self.manifest,p)
     def test_final_review_requires_specific_actual_front(self):
-        r=bind_review(self.manifest,self.root/'final-review.json',front=self.root/'front.png',preview=self.root/'preview.html');self.assertTrue(r['ok'],r)
+        review,preview=self.root/'final-review.json',self.root/'preview.html'
+        r=bind_review(self.manifest,review,front=self.root/'front.png',preview=preview);self.assertTrue(r['ok'],r)
+        with self.refused('wrong_front'):bind_review(self.manifest,review,front=self.root/'composite.png',preview=preview)
 
 if __name__=='__main__':unittest.main()

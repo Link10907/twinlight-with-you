@@ -5,14 +5,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from visual_v2_fixtures import design, dossier, images, save
+from visual_v2_fixtures import (capabilities, design, images, open_run, plan as compile_plan, recorded_call,
+                                return_image, reviewed_prototype, save)
+from twinlight_core.card_context import preset
 from twinlight_core.generation_plan import register_image, repair_plan, write_plan
 from twinlight_core.visual_contract import VisualContractError, sha256, style_for, style_references
-
-
-CAPS = {'version':'image-capabilities-1','image_generation':True,'reference_images':True,
-        'native_transparency':True,'native_canvases':[[600,800]],
-        'source':'Synthetic compiler fixture; no real image provider was invoked.'}
 
 
 class ImageTaskScopeTests(unittest.TestCase):
@@ -26,19 +23,20 @@ class ImageTaskScopeTests(unittest.TestCase):
         out.mkdir(exist_ok=True)
         source = out / 'design.json'
         save(source, content)
-        plan = write_plan(source, out, canvas=(600,800), capabilities=CAPS)
+        open_run(out)
+        plan = write_plan(source, out, canvas=(600,800), capabilities=capabilities(out))
         job = plan['jobs'][0]
         prompt = out / job['prompt']['file']
         self.assertEqual(job['prompt']['sha256'], sha256(prompt))
         return out, plan, prompt.read_text(encoding='utf-8')
 
     def test_compiled_prototype_is_one_scene_before_style_and_product_context(self):
-        for kind, style_id in (('human','twinlight-collector'), ('animal','forest-fantasy'),
+        for kind, style_id in (('human','twinlight-collector'), ('human','forest-fantasy'),
                                ('object','eastern-fantasy-scroll')):
             with self.subTest(kind=kind, style=style_id):
                 content = design(kind, style_id)
                 original = copy.deepcopy(content)
-                out, plan, prompt = self.compile(content, kind)
+                out, plan, prompt = self.compile(content, style_id)
                 self.assertEqual(content, original)
                 self.assertEqual(len(plan['jobs']), 1)
                 job = plan['jobs'][0]
@@ -52,14 +50,14 @@ class ImageTaskScopeTests(unittest.TestCase):
                 self.assertEqual(job['task_scope']['host_renderer_only'],
                                  ['website_ui','card_frame','typography','foil_animation'])
                 # The provider's actual hashed prompt establishes its deliverable,
-                # dimensions and current subject before the longer style brief.
-                front = prompt.split('固定画风：', 1)[0]
-                for value in ('连续场景插画', '600×800', content['subject']['species'],
-                              content['subject']['pose'], '宿主程序组装'):
+                # dimensions and current subject before the style's drawing preset.
+                front = prompt.split('画法：', 1)[0]
+                for value in ('仅画一幅无字连续插画', '600×800', content['subject']['species'],
+                              content['subject']['pose']):
                     self.assertIn(value, front)
-                style = style_for(style_id)
-                for field in ('visual_language','materials_and_light','palette'):
-                    self.assertIn(style[field], prompt)
+                for value in preset(content['style']).values():
+                    self.assertIn(value, prompt)
+                self.assertIn('不画文字、边框、界面拼贴或固定反光', prompt)
                 for trait in content['subject']['appearance']:
                     self.assertIn(trait['description'], prompt)
                 self.assertIn(content['scene']['setting'], prompt)
@@ -97,9 +95,10 @@ class ImageTaskScopeTests(unittest.TestCase):
 
     def test_native_layer_tasks_have_one_composition_input_and_distinct_alpha(self):
         out = self.root/'layers'
-        dossier(out)
-        plan = write_plan(out/'art-direction.json', out, phase='layers', capabilities=CAPS)
-        self.assertEqual([j['role'] for j in plan['jobs']], ['background','subject','effects'])
+        reviewed_prototype(out)
+        plan = compile_plan(out, 'layers')
+        ownership = {'background':'移除主角及接触道具', 'subject':'只保留主角及接触道具', 'effects':'只保留指定近景'}
+        self.assertEqual([j['role'] for j in plan['jobs']], list(ownership))
         for job in plan['jobs']:
             with self.subTest(role=job['role']):
                 self.assertEqual(job['task_scope']['artifact_kind'], 'native_layer')
@@ -113,7 +112,7 @@ class ImageTaskScopeTests(unittest.TestCase):
                 self.assertEqual(job['referenced_image_paths'], [str(out/'prototype.png')])
                 self.assertEqual(job['transparent'], job['role'] in ('subject','effects'))
                 prompt = (out/job['prompt']['file']).read_text()
-                self.assertIn(job['ownership_instruction'], prompt)
+                self.assertIn(ownership[job['role']], prompt)
                 self.assertIn('600×800', prompt)
                 self.assertIn('Image1', prompt)
 
@@ -121,15 +120,11 @@ class ImageTaskScopeTests(unittest.TestCase):
         out, plan, _ = self.compile(design())
         source = self.root/'native-return'
         images(source)
-        raw = source/'response.txt'
-        raw.write_text('SYNTHETIC TEST ONLY artifact synthetic-prototype')
-        result = register_image(out/'generation-plan.json', 'prototype', source/'prototype.png', raw,
-                                tool='SYNTHETIC-TEST-ADAPTER', call_id='synthetic-call', artifact_id='synthetic-prototype')
+        result = return_image(out, 'prototype', source/'prototype.png')
         self.assertTrue(result['ok'], result)
         self.assertFalse(result['art_approved'])
         self.assertFalse(result['generation_provenance_verified'])
-        evidence = json.loads((out/'art-evidence.json').read_text())
-        call = json.loads((out/evidence['images']['prototype']['call']['file']).read_text())
+        _, call = recorded_call(out, 'prototype')
         self.assertEqual(call['request']['task_scope'], plan['jobs'][0]['task_scope'])
         self.assertEqual(call['request']['reference_images'], plan['jobs'][0]['reference_images'])
         frozen_prompt = out/call['request']['prompt']['file']
@@ -147,8 +142,8 @@ class ImageTaskScopeTests(unittest.TestCase):
 
     def test_local_repair_preserves_scope_and_native_edit_inputs(self):
         out = self.root/'layers'
-        dossier(out)
-        before = write_plan(out/'art-direction.json', out, phase='layers', capabilities=CAPS)
+        reviewed_prototype(out)
+        before = compile_plan(out, 'layers')
         repair_plan(out/'generation-plan.json', 'subject',
                     'Remove the retained right-corner leaves; keep the hands and paper crane at their existing coordinates.')
         after = json.loads((out/'generation-plan.json').read_text())

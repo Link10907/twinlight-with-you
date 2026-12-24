@@ -6,6 +6,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 from test_card_art import AT, FIXTURE, native_fixture
+from visual_v2_fixtures import brief
 from twinlight_core import lite
 from twinlight_core.art import validate_layers
 from twinlight_core.cardgen import card_spec
@@ -28,15 +29,16 @@ class CompositionLock(unittest.TestCase):
         manifest["composition"] = {**copy.deepcopy(self.lock), **regions}
         save(self.manifest, manifest)
 
-    def test_spec_uses_actual_generator_canvas_in_every_image_and_text_brief(self):
+    def test_spec_uses_actual_generator_canvas_in_every_image_brief(self):
         lock = {**self.lock, "canvas": {"width": 1086, "height": 1448},
                 "subject_bounds": [.12, .10, .9, .80]}
-        spec = card_spec(self.data, generated_at=AT, canvas=(1086, 1448), composition=lock)
+        spec = card_spec(self.data, generated_at=AT, canvas=(1086, 1448), composition=lock, art_prompt=brief(self.persona))
         self.assertEqual((spec["canvas"]["width"], spec["canvas"]["height"]), (1086, 1448))
         self.assertEqual(spec["manifest_template"]["composition"], lock)
         for role, prompt in spec["prompts"].items():
             with self.subTest(role=role):
-                self.assertIn("1086×1448", prompt)
+                # Spirit and text are made by the program, not by an image call.
+                self.assertIn("同画布" if role in ("spirit", "text") else "1086×1448", prompt)
                 self.assertNotIn("1080×1440", prompt)
         self.assertEqual(spec["persona_digest"], self.persona)
         self.assertTrue(spec["quality_review"]["required"])
