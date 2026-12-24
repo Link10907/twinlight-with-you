@@ -238,9 +238,10 @@ def check_stage(ws: Path) -> dict:
         from .template_origin import verify_site
         try:
             found = art_inputs(p)
+            # The art stage accepts an empty selection only for an explicit placeholder choice.
             report = build_lite(_profile_data(p), p["site"], generated_at=state["created_at"],
                                 confirmed=state["stages"]["review"]["status"] == "passed",
-                                **_art_kwargs(found))
+                                debug_placeholder=not found, **_art_kwargs(found))
             verified = verify_site(p["site"])
             check(verified['ok'], '固定模板来源验收失败，不能进入完成状态')
             _pass(state, stage, {**report, "html_sha256": sha(p["html"]), "template_verification": verified})
@@ -418,11 +419,18 @@ def next_action(ws: Path) -> dict:
             art_prompt = p["art_brief"].read_text(encoding="utf-8") if p["art_brief"].is_file() else None
             spec = card_spec(data, generated_at=state["created_at"], art_prompt=art_prompt)
         except (ContractError, OSError, UnicodeError) as exc:
+            image_input = p["card"] / "card-image-input.json"
+            prepare = [sys.executable, str(ROOT / "scripts" / "visual_plan.py"), "init", str(image_input),
+                       "--persona-digest", lite.persona_digest(data), "--out", str(p["art_brief"])]
             out.update({"read": [str(ROOT / "CARD.md"), str(ROOT / "prompts" / "card-generation.md"),
                                   str(ROOT / "references" / "art-direction.md")],
                         "write": str(p["art_brief"]), "art_brief": str(p["art_brief"]), "brief_required": True,
+                        "image_input": str(image_input),
+                        "image_input_schema": str(ROOT / "schemas" / "card-image-input.schema.json"),
+                        "prepare": " ".join(shlex.quote(a) for a in prepare),
                         "errors": [{"path": "card/art-brief.txt", "code": "art_brief", "message": str(exc)}],
-                        "do": ["在 write 路径写入本次独立美术 brief（20–1500 字），使用本次授权资料、明确偏好与最新反馈；未指定的设计由你自主选择。",
+                        "do": ["按 image_input_schema 在 image_input 路径只写看得见的形象、场景和一个画风，使用本次授权资料、明确偏好与最新反馈；未指定的设计由你自主选择。",
+                               "运行 prepare：它绑定本人并把美术 brief 写入 write 路径。自由文字 brief 不再被接受；write 路径已有旧 brief 时先改名保留，prepare 不会覆盖。",
                                "不要为了画风或生图补写 card.art_prompt 到 twinlight.json，也不要修改已核对文案、人物绑定或确认记录。",
                                "写好后运行 then 取得卡片规格；已有绑定合格的成品图层可直接运行 check 消费，渲染不需要新增生图提示。"],
                         "then": cmd("next", "--workspace", w)})

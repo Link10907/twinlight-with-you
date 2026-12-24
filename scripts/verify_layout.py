@@ -62,7 +62,8 @@ def main() -> int:
             checks.append({'name': name, 'passed': False, 'input_errors': errors})
             break
         save(args.out / (name + '.json'), data)
-        build_lite(data, args.out / name, generated_at='2026-10-04T00:00:00Z')
+        # A layout check has no artwork; ask for the engineering placeholder by name.
+        build_lite(data, args.out / name, generated_at='2026-10-04T00:00:00Z', debug_placeholder=True)
         command = [sys.executable, str(ROOT / 'scripts/verify_browser.py'),
                    '--html', str(args.out / name / 'index.html'), '--out', str(args.out / (name + '-browser'))]
         if index or args.skip_continuous:
